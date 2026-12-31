@@ -42,11 +42,36 @@ class SettingsStore(context: Context) {
 
     val autoPull = MutableStateFlow(prefs.getBoolean(KEY_AUTO_PULL, false))
     val keepAlive = MutableStateFlow(prefs.getBoolean(KEY_KEEP_ALIVE, true))
+    val showFileBadges = MutableStateFlow(prefs.getBoolean(KEY_FILE_BADGES, true))
     val showRawThumbnails = MutableStateFlow(prefs.getBoolean(KEY_RAW_THUMBS, true))
     val pairJpeg = MutableStateFlow(prefs.getBoolean(KEY_PAIR_JPEG, true))
     val favoritesOnly = MutableStateFlow(prefs.getBoolean(KEY_FAVORITES_ONLY, false))
     val chunkSize = MutableStateFlow(prefs.getInt(KEY_CHUNK, DEFAULT_CHUNK))
     val keepAliveSeconds = MutableStateFlow(prefs.getInt(KEY_KEEPALIVE_SECONDS, 15))
+
+    /** Initial ordering used by both camera and phone libraries in Browse. */
+    val browseSort = MutableStateFlow(
+        BrowseSort.from(prefs.getString(KEY_BROWSE_SORT, null)),
+    )
+
+    /** Grid/list/carousel layout, shared by camera and phone libraries. */
+    val browseDisplayMode = MutableStateFlow(
+        BrowseDisplayMode.from(prefs.getString(KEY_BROWSE_DISPLAY_MODE, null)),
+    )
+
+    /** Column count used only while [browseDisplayMode] is GRID. */
+    val browseColumns = MutableStateFlow(
+        prefs.getInt(KEY_BROWSE_COLUMNS, DEFAULT_BROWSE_COLUMNS)
+            .coerceIn(MIN_BROWSE_COLUMNS, MAX_BROWSE_COLUMNS),
+    )
+
+    /** Shared-storage destination used for new camera downloads. */
+    val downloadLocation = MutableStateFlow(
+        DownloadLocation.from(prefs.getString(KEY_DOWNLOAD_LOCATION, null)),
+    )
+
+    /** Raw custom folder text; [downloadLocation] decides whether it is active. */
+    val customDownloadPath = MutableStateFlow(prefs.getString(KEY_DOWNLOAD_CUSTOM_PATH, "") ?: "")
 
     /** Remote shutter self-timer in seconds (0 = immediate). */
     val selfTimerSeconds = MutableStateFlow(prefs.getInt(KEY_SELF_TIMER, 0))
@@ -66,6 +91,27 @@ class SettingsStore(context: Context) {
     fun setKeepAliveSeconds(seconds: Int) {
         keepAliveSeconds.value = seconds
         prefs.edit().putInt(KEY_KEEPALIVE_SECONDS, seconds).apply()
+    }
+
+    fun setBrowseSort(sort: BrowseSort) {
+        browseSort.value = sort
+        prefs.edit().putString(KEY_BROWSE_SORT, sort.key).apply()
+    }
+
+    fun setBrowseDisplayMode(mode: BrowseDisplayMode) {
+        browseDisplayMode.value = mode
+        prefs.edit().putString(KEY_BROWSE_DISPLAY_MODE, mode.key).apply()
+    }
+
+    fun setShowFileBadges(show: Boolean) {
+        showFileBadges.value = show
+        prefs.edit().putBoolean(KEY_FILE_BADGES, show).apply()
+    }
+
+    fun setBrowseColumns(columns: Int) {
+        val safe = columns.coerceIn(MIN_BROWSE_COLUMNS, MAX_BROWSE_COLUMNS)
+        browseColumns.value = safe
+        prefs.edit().putInt(KEY_BROWSE_COLUMNS, safe).apply()
     }
 
     var lastSsid: String
@@ -143,6 +189,25 @@ class SettingsStore(context: Context) {
         prefs.edit().putInt(KEY_CHUNK, bytes).apply()
     }
 
+    fun setDownloadLocation(location: DownloadLocation) {
+        downloadLocation.value = location
+        prefs.edit().putString(KEY_DOWNLOAD_LOCATION, location.key).apply()
+    }
+
+    fun setCustomDownloadPath(path: String) {
+        customDownloadPath.value = path
+        prefs.edit().putString(KEY_DOWNLOAD_CUSTOM_PATH, path).apply()
+    }
+
+    /** MediaStore relative folder for new still downloads (no trailing slash). */
+    fun imageRelativePath(): String = downloadLocation.value.imagePath(customDownloadPath.value)
+
+    /** MediaStore relative folder for new movie downloads (no trailing slash). */
+    fun videoRelativePath(): String = downloadLocation.value.videoPath(customDownloadPath.value)
+
+    fun downloadLocationSummary(): String =
+        downloadLocation.value.summary(customDownloadPath.value)
+
     fun importKey(handle: Int, size: Long): String = "$handle:$size"
 
     fun isImported(handle: Int, size: Long): Boolean =
@@ -195,11 +260,15 @@ class SettingsStore(context: Context) {
         }
         autoPull.value = false
         keepAlive.value = true
+        showFileBadges.value = true
         showRawThumbnails.value = true
         pairJpeg.value = true
         favoritesOnly.value = false
         chunkSize.value = DEFAULT_CHUNK
         keepAliveSeconds.value = 15
+        browseSort.value = BrowseSort.DEFAULT
+        browseDisplayMode.value = BrowseDisplayMode.DEFAULT
+        browseColumns.value = DEFAULT_BROWSE_COLUMNS
         selfTimerSeconds.value = 0
         liveViewQuality.value = 0
         focusPeaking.value = false
@@ -211,6 +280,8 @@ class SettingsStore(context: Context) {
         showInterval.value = false
         showTimer.value = false
         deleteLocalCopies.value = false
+        downloadLocation.value = DownloadLocation.PICTURES
+        customDownloadPath.value = ""
         mode.value = ConnectMode.AP
     }
 
@@ -287,8 +358,14 @@ companion object {
     private const val KEY_PAIR_JPEG = "pair_jpeg"
         private const val KEY_CHUNK = "chunk_size"
         private const val KEY_KEEPALIVE_SECONDS = "keepalive_seconds"
+        private const val KEY_BROWSE_SORT = "browse_sort"
+        private const val KEY_BROWSE_DISPLAY_MODE = "browse_display_mode"
+        private const val KEY_FILE_BADGES = "show_file_badges"
+        private const val KEY_BROWSE_COLUMNS = "browse_columns"
     private const val KEY_SELF_TIMER = "self_timer_seconds"
     private const val KEY_DELETE_LOCAL = "delete_local_copies"
+    private const val KEY_DOWNLOAD_LOCATION = "download_location"
+    private const val KEY_DOWNLOAD_CUSTOM_PATH = "download_custom_path"
     private const val KEY_LV_QUALITY = "lv_quality"
     private const val KEY_TOOLS_V2 = "tools_defaults_v2"
     private const val KEY_TOOLS_V3 = "tools_defaults_v3"
@@ -310,6 +387,10 @@ companion object {
         private const val KEY_MODE = "connect_mode"
 
         const val DEFAULT_CHUNK = 4 * 1024 * 1024
+        const val DEFAULT_BROWSE_COLUMNS = 3
+        const val MIN_BROWSE_COLUMNS = 2
+        const val MAX_BROWSE_COLUMNS = 5
+        val BROWSE_COLUMN_CHOICES = (MIN_BROWSE_COLUMNS..MAX_BROWSE_COLUMNS).toList()
         private const val IMPORTS_WRITE_BATCH = 20
 
         val CHUNK_CHOICES = listOf(

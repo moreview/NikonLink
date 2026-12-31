@@ -56,7 +56,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.mutableLongStateOf
 import kotlinx.coroutines.delay
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
@@ -806,27 +806,28 @@ private fun LiveViewport(
     val previewBytes by repo.preview.collectAsStateWithLifecycle()
     val shot by repo.lastShot.collectAsStateWithLifecycle()
     val useStill = previewBytes == null
-    val frame by produceState<ImageBitmap?>(initialValue = null, shot, useStill) {
-        value = if (!useStill) null else shot?.let { bytes ->
+    var frame by remember { mutableStateOf<ImageBitmap?>(null) }
+    var liveFrame by remember { mutableStateOf<ImageBitmap?>(null) }
+    var peakingFrame by remember { mutableStateOf<ImageBitmap?>(null) }
+    var lastPeakingAt by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(shot, useStill) {
+        frame = if (!useStill) null else shot?.let { bytes ->
             withContext(Dispatchers.Default) { com.achooluv.nikonlink.util.BitmapDecoding.sampledBytes(bytes, 2800)?.asImageBitmap() }
         }
     }
-    val liveFrame by produceState<ImageBitmap?>(initialValue = null, previewBytes) {
-        value = previewBytes?.let { bytes ->
+    LaunchedEffect(previewBytes) {
+        liveFrame = previewBytes?.let { bytes ->
             withContext(Dispatchers.Default) { com.achooluv.nikonlink.util.BitmapDecoding.sampledBytes(bytes, 2400)?.asImageBitmap() }
         }
     }
-    val peakingFrame by produceState<ImageBitmap?>(initialValue = null, liveFrame, peaking) {
-        if (!peaking) {
-            value = null
-        } else {
-            val now = System.currentTimeMillis()
-            val src = liveFrame
-            if (src != null && now - lastPeakingAt >= 120) {
-                lastPeakingAt = now
-                value = withContext(Dispatchers.Default) {
-                    runCatching { renderPeaking(src.asAndroidBitmap())?.asImageBitmap() }.getOrNull()
-                }
+    LaunchedEffect(liveFrame, peaking) {
+        val src = liveFrame
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!peaking || src == null) peakingFrame = null
+        else if (now - lastPeakingAt >= 120) {
+            lastPeakingAt = now
+            peakingFrame = withContext(Dispatchers.Default) {
+                runCatching { renderPeaking(src.asAndroidBitmap())?.asImageBitmap() }.getOrNull()
             }
         }
     }
@@ -938,7 +939,6 @@ private fun renderPeaking(source: android.graphics.Bitmap): android.graphics.Bit
     return overlay
 }
 
-private var lastPeakingAt = 0L
 
 /** Decodes a JPEG down to roughly [maxDim] px, so a 24 MP shot is never fully inflated. */
 

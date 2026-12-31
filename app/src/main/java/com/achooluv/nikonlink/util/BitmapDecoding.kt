@@ -40,7 +40,7 @@ internal object BitmapDecoding {
             resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
             var sample = 1
-            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxSide) sample *= 2
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample / 2 >= maxSide.coerceAtLeast(1)) sample *= 2
             val options = BitmapFactory.Options().apply { inSampleSize = sample }
             val bitmap = resolver.openInputStream(uri)?.use {
                 BitmapFactory.decodeStream(it, null, options)
@@ -55,10 +55,11 @@ internal object BitmapDecoding {
                     }
                 } ?: 0f
             }.getOrDefault(0f)
-            if (rotation == 0f) {
+            val scale = minOf(1f, maxSide.toFloat() / maxOf(bitmap.width, bitmap.height))
+            if (rotation == 0f && scale == 1f) {
                 bitmap
             } else {
-                val matrix = Matrix().apply { postRotate(rotation) }
+                val matrix = Matrix().apply { postScale(scale, scale); postRotate(rotation) }
                 val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
                 if (rotated !== bitmap) bitmap.recycle()
                 rotated

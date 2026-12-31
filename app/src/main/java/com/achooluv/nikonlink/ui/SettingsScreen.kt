@@ -33,16 +33,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -73,35 +78,53 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.achooluv.nikonlink.BuildConfig
+import com.achooluv.nikonlink.ai.AiStore
 import com.achooluv.nikonlink.Diagnostics
 import com.achooluv.nikonlink.NikonLinkRepository
 import com.achooluv.nikonlink.camera.formatBytes
+import com.achooluv.nikonlink.data.BrowseDisplayMode
+import com.achooluv.nikonlink.data.BrowseSort
+import com.achooluv.nikonlink.data.DownloadLocation
 import com.achooluv.nikonlink.data.SettingsStore
+import com.achooluv.nikonlink.data.normalizeMediaFolder
 import com.achooluv.nikonlink.update.UpdateChecker
 import com.achooluv.nikonlink.update.UpdateInfo
 import com.achooluv.nikonlink.update.UpdateManager
 
-/** The four detail pages settings drills into. */
+/** The detail pages settings drills into. */
 private enum class SettingsPage(val title: String) {
     TRANSPORT("传输"),
     CONNECTION("连接"),
+    BROWSE("浏览"),
     STORAGE("存储"),
+    AI("AI 服务商"),
     DIAGNOSTICS("诊断"),
 }
 
 @Composable
-fun SettingsScreen(repo: NikonLinkRepository) {
+fun SettingsScreen(
+    repo: NikonLinkRepository,
+    openAiRequest: Int = 0,
+    onOpenAiConsumed: () -> Unit = {},
+) {
     val settings = repo.settings
     val autoPull by settings.autoPull.collectAsStateWithLifecycle()
     val keepAlive by settings.keepAlive.collectAsStateWithLifecycle()
     val keepAliveSeconds by settings.keepAliveSeconds.collectAsStateWithLifecycle()
+    val showBadges by settings.showFileBadges.collectAsStateWithLifecycle()
     val rawThumbs by settings.showRawThumbnails.collectAsStateWithLifecycle()
     val pairJpeg by settings.pairJpeg.collectAsStateWithLifecycle()
     val favoritesOnly by settings.favoritesOnly.collectAsStateWithLifecycle()
     val pairing by repo.pairing.collectAsStateWithLifecycle()
     val pairingNote by repo.pairingNote.collectAsStateWithLifecycle()
     val chunk by settings.chunkSize.collectAsStateWithLifecycle()
+    val browseSort by settings.browseSort.collectAsStateWithLifecycle()
+    val browseDisplayMode by settings.browseDisplayMode.collectAsStateWithLifecycle()
+    val browseColumns by settings.browseColumns.collectAsStateWithLifecycle()
+    val downloadLocation by settings.downloadLocation.collectAsStateWithLifecycle()
+    val customDownloadPath by settings.customDownloadPath.collectAsStateWithLifecycle()
     val eventsSupported by repo.eventsSupported.collectAsStateWithLifecycle()
+    val aiProviders by repo.ai.providers.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -141,6 +164,13 @@ fun SettingsScreen(repo: NikonLinkRepository) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    LaunchedEffect(openAiRequest) {
+        if (openAiRequest > 0) {
+            pageName = SettingsPage.AI.name
+            onOpenAiConsumed()
+        }
+    }
+
     BackHandler(enabled = page != null) { pageName = null }
 
     AnimatedContent(
@@ -158,12 +188,20 @@ fun SettingsScreen(repo: NikonLinkRepository) {
         },
         label = "settingsPage",
     ) { target ->
-        if (target == null) {
+        if (target == SettingsPage.AI) {
+            AiSettingsPanel(store = repo.ai, onBack = { pageName = null })
+        } else if (target == null) {
             SettingsHome(
                 autoPull = autoPull,
                 chunk = chunk,
                 keepAlive = keepAlive,
                 keepAliveSeconds = keepAliveSeconds,
+                aiProviderCount = aiProviders.size,
+                aiKeyCount = aiProviders.sumOf { it.keyCount },
+                browseDisplayMode = browseDisplayMode,
+                browseColumns = browseColumns,
+                downloadLocation = downloadLocation,
+                customDownloadPath = customDownloadPath,
                 versionName = versionName,
                 updateState = updateState,
                 onOpen = { pageName = it.name },
@@ -186,6 +224,8 @@ fun SettingsScreen(repo: NikonLinkRepository) {
                 chunk = chunk,
                 keepAlive = keepAlive,
                 keepAliveSeconds = keepAliveSeconds,
+                showBadges = showBadges,
+                onBadges = settings::setShowFileBadges,
                 rawThumbs = rawThumbs,
                 pairJpeg = pairJpeg,
                 favoritesOnly = favoritesOnly,
@@ -206,8 +246,18 @@ fun SettingsScreen(repo: NikonLinkRepository) {
                 pairingNote = pairingNote,
                 onPairCamera = { repo.pairCamera() },
                 onClearPairingNote = { repo.clearPairingNote() },
+                browseSort = browseSort,
+                onBrowseSort = { settings.setBrowseSort(it) },
+                browseDisplayMode = browseDisplayMode,
+                onBrowseDisplayMode = { settings.setBrowseDisplayMode(it) },
+                browseColumns = browseColumns,
+                onBrowseColumns = { settings.setBrowseColumns(it) },
                 onClearRecords = { confirmClear = true },
                 onResetAll = { confirmReset = true },
+                downloadLocation = downloadLocation,
+                customDownloadPath = customDownloadPath,
+                onDownloadLocation = { settings.setDownloadLocation(it) },
+                onCustomDownloadPath = { settings.setCustomDownloadPath(it) },
                 deleteLocalCopies = settings.deleteLocalCopies.collectAsStateWithLifecycle().value,
                 onDeleteLocalCopies = { settings.setDeleteLocalCopies(it) },
                 onCopyDiagnostics = {
@@ -297,6 +347,12 @@ private fun SettingsHome(
     chunk: Int,
     keepAlive: Boolean,
     keepAliveSeconds: Int,
+    aiProviderCount: Int,
+    aiKeyCount: Int,
+    browseDisplayMode: BrowseDisplayMode,
+    browseColumns: Int,
+    downloadLocation: DownloadLocation,
+    customDownloadPath: String,
     versionName: String,
     updateState: UpdateManager.State,
     onOpen: (SettingsPage) -> Unit,
@@ -319,13 +375,9 @@ private fun SettingsHome(
                 .padding(horizontal = 20.dp),
         ) {
             Spacer(Modifier.height(18.dp))
+            SectionTitle("连接与传输")
+            Spacer(Modifier.height(8.dp))
             NikonCard(contentPadding = 6) {
-                SettingsRow(
-                    title = "传输",
-                    value = "自动拉取${if (autoPull) "开" else "关"} · ${SettingsStore.chunkLabel(chunk)}",
-                    onClick = { onOpen(SettingsPage.TRANSPORT) },
-                )
-                RowDivider()
                 SettingsRow(
                     title = "连接",
                     value = if (keepAlive) "心跳 ${keepAliveSeconds}s" else "心跳关闭",
@@ -333,11 +385,46 @@ private fun SettingsHome(
                 )
                 RowDivider()
                 SettingsRow(
-                    title = "存储",
-                    value = "Pictures / Movies",
-                    onClick = { onOpen(SettingsPage.STORAGE) },
+                    title = "传输",
+                    value = "自动拉取${if (autoPull) "开" else "关"} · ${SettingsStore.chunkLabel(chunk)}",
+                    onClick = { onOpen(SettingsPage.TRANSPORT) },
+                )
+            }
+
+            Spacer(Modifier.height(22.dp))
+            SectionTitle("浏览与存储")
+            Spacer(Modifier.height(8.dp))
+            NikonCard(contentPadding = 6) {
+                SettingsRow(
+                    title = "浏览",
+                    value = if (browseDisplayMode == BrowseDisplayMode.GRID) {
+                        "网格 · 每行 $browseColumns 个"
+                    } else browseDisplayMode.label,
+                    onClick = { onOpen(SettingsPage.BROWSE) },
                 )
                 RowDivider()
+                SettingsRow(
+                    title = "存储",
+                    value = downloadLocation.summary(customDownloadPath),
+                    onClick = { onOpen(SettingsPage.STORAGE) },
+                )
+            }
+
+            Spacer(Modifier.height(22.dp))
+            SectionTitle("AI 与创作")
+            Spacer(Modifier.height(8.dp))
+            NikonCard(contentPadding = 6) {
+                SettingsRow(
+                    title = "AI 服务商",
+                    value = if (aiProviderCount == 0) "未配置" else "${aiProviderCount} 个服务商 · ${aiKeyCount} 个 Key",
+                    onClick = { onOpen(SettingsPage.AI) },
+                )
+            }
+
+            Spacer(Modifier.height(22.dp))
+            SectionTitle("系统")
+            Spacer(Modifier.height(8.dp))
+            NikonCard(contentPadding = 6) {
                 SettingsRow(
                     title = "诊断",
                     value = "复制诊断信息",
@@ -369,6 +456,8 @@ private fun SettingsDetail(
     chunk: Int,
     keepAlive: Boolean,
     keepAliveSeconds: Int,
+    showBadges: Boolean,
+    onBadges: (Boolean) -> Unit,
     rawThumbs: Boolean,
     pairJpeg: Boolean,
     favoritesOnly: Boolean,
@@ -383,10 +472,20 @@ private fun SettingsDetail(
     pairingNote: String?,
     onPairCamera: () -> Unit,
     onClearPairingNote: () -> Unit,
+    browseSort: BrowseSort,
+    onBrowseSort: (BrowseSort) -> Unit,
+    browseDisplayMode: BrowseDisplayMode,
+    onBrowseDisplayMode: (BrowseDisplayMode) -> Unit,
+    browseColumns: Int,
+    onBrowseColumns: (Int) -> Unit,
     onClearRecords: () -> Unit,
     onResetAll: () -> Unit,
     deleteLocalCopies: Boolean,
     onDeleteLocalCopies: (Boolean) -> Unit,
+    downloadLocation: DownloadLocation,
+    customDownloadPath: String,
+    onDownloadLocation: (DownloadLocation) -> Unit,
+    onCustomDownloadPath: (String) -> Unit,
     onCopyDiagnostics: () -> Unit,
     onClearLogs: () -> Unit,
 ) {
@@ -415,26 +514,41 @@ private fun SettingsDetail(
                     chunk = chunk,
                     onAutoPull = onAutoPull,
                     onChunk = onChunk,
+                    pairJpeg = pairJpeg,
+                    onPairJpeg = onPairJpeg,
                 )
                 SettingsPage.CONNECTION -> ConnectionPanel(
                     keepAlive = keepAlive,
                     keepAliveSeconds = keepAliveSeconds,
-                    rawThumbs = rawThumbs,
-                    pairJpeg = pairJpeg,
-                    favoritesOnly = favoritesOnly,
                     onKeepAlive = onKeepAlive,
                     onKeepAliveSeconds = onKeepAliveSeconds,
-                    onRawThumbs = onRawThumbs,
-                    onPairJpeg = onPairJpeg,
-                    onFavoritesOnly = onFavoritesOnly,
                     pairing = pairing,
                     pairingNote = pairingNote,
                     onPairCamera = onPairCamera,
                     onClearPairingNote = onClearPairingNote,
                 )
+                SettingsPage.AI -> Unit
+                SettingsPage.BROWSE -> BrowsePanel(
+                    sort = browseSort,
+                    onSort = onBrowseSort,
+                    displayMode = browseDisplayMode,
+                    onDisplayMode = onBrowseDisplayMode,
+                    columns = browseColumns,
+                    onColumns = onBrowseColumns,
+                    showBadges = showBadges,
+                    onBadges = onBadges,
+                    rawThumbs = rawThumbs,
+                    onRawThumbs = onRawThumbs,
+                    favoritesOnly = favoritesOnly,
+                    onFavoritesOnly = onFavoritesOnly,
+                )
                 SettingsPage.STORAGE -> StoragePanel(
                     deleteLocalCopies = deleteLocalCopies,
                     onDeleteLocalCopies = onDeleteLocalCopies,
+                    downloadLocation = downloadLocation,
+                    customDownloadPath = customDownloadPath,
+                    onDownloadLocation = onDownloadLocation,
+                    onCustomDownloadPath = onCustomDownloadPath,
                     onClearRecords = onClearRecords,
                     onResetAll = onResetAll,
                 )
@@ -455,6 +569,8 @@ private fun TransportPanel(
     chunk: Int,
     onAutoPull: (Boolean) -> Unit,
     onChunk: (Int) -> Unit,
+    pairJpeg: Boolean,
+    onPairJpeg: (Boolean) -> Unit,
 ) {
     NikonCard {
         SettingSwitch(
@@ -466,6 +582,16 @@ private fun TransportPanel(
             },
             checked = autoPull,
             onCheckedChange = onAutoPull,
+        )
+        HorizontalDivider(
+            color = NikonLinkTheme.colors.line,
+            modifier = Modifier.padding(vertical = 16.dp),
+        )
+        SettingSwitch(
+            title = "RAW 顺带下载配对 JPEG",
+            subtitle = "选中 DSC_0001.NEF 时，如果卡里有同名的 DSC_0001.JPG 就一起下载，方便直接预览与分享。",
+            checked = pairJpeg,
+            onCheckedChange = onPairJpeg,
         )
         HorizontalDivider(
             color = NikonLinkTheme.colors.line,
@@ -515,14 +641,8 @@ private fun TransportPanel(
 private fun ConnectionPanel(
     keepAlive: Boolean,
     keepAliveSeconds: Int,
-    rawThumbs: Boolean,
-    pairJpeg: Boolean,
-    favoritesOnly: Boolean,
     onKeepAlive: (Boolean) -> Unit,
     onKeepAliveSeconds: (Int) -> Unit,
-    onRawThumbs: (Boolean) -> Unit,
-    onPairJpeg: (Boolean) -> Unit,
-    onFavoritesOnly: (Boolean) -> Unit,
     pairing: NikonLinkRepository.PairingState,
     pairingNote: String?,
     onPairCamera: () -> Unit,
@@ -562,36 +682,6 @@ private fun ConnectionPanel(
                 }
             }
         }
-        HorizontalDivider(
-            color = NikonLinkTheme.colors.line,
-            modifier = Modifier.padding(vertical = 16.dp),
-        )
-        SettingSwitch(
-            title = "RAW 使用相机缩略图",
-            subtitle = "RAW 只下载完整文件不解码；预览统一用相机内嵌 JPEG 缩略图。",
-            checked = rawThumbs,
-            onCheckedChange = onRawThumbs,
-        )
-        HorizontalDivider(
-            color = NikonLinkTheme.colors.line,
-            modifier = Modifier.padding(vertical = 16.dp),
-        )
-        SettingSwitch(
-            title = "RAW 顺带下载配对 JPEG",
-            subtitle = "选中 DSC_0001.NEF 时，如果卡里有同名的 DSC_0001.JPG 就一起下载，方便直接预览与分享。",
-            checked = pairJpeg,
-            onCheckedChange = onPairJpeg,
-        )
-        HorizontalDivider(
-            color = NikonLinkTheme.colors.line,
-            modifier = Modifier.padding(vertical = 16.dp),
-        )
-        SettingSwitch(
-            title = "仅收藏滤镜",
-            subtitle = "开启后，从浏览页点调色板只显示已收藏的云创滤镜。",
-            checked = favoritesOnly,
-            onCheckedChange = onFavoritesOnly,
-        )
         HorizontalDivider(
             color = NikonLinkTheme.colors.line,
             modifier = Modifier.padding(vertical = 16.dp),
@@ -659,16 +749,163 @@ private fun PairingSection(
 }
 
 @Composable
+private fun BrowsePanel(
+    sort: BrowseSort,
+    onSort: (BrowseSort) -> Unit,
+    displayMode: BrowseDisplayMode,
+    onDisplayMode: (BrowseDisplayMode) -> Unit,
+    columns: Int,
+    onColumns: (Int) -> Unit,
+    showBadges: Boolean,
+    onBadges: (Boolean) -> Unit,
+    rawThumbs: Boolean,
+    onRawThumbs: (Boolean) -> Unit,
+    favoritesOnly: Boolean,
+    onFavoritesOnly: (Boolean) -> Unit,
+) {
+    NikonCard(contentPadding = 16) {
+        SettingsSelectRow("显示模式", displayMode, BrowseDisplayMode.entries, { it.label }, onDisplayMode)
+        if (displayMode == BrowseDisplayMode.GRID) {
+            SettingsSelectRow("每行文件数", columns, SettingsStore.BROWSE_COLUMN_CHOICES, { "$it 个" }, onColumns)
+        }
+        SettingsSelectRow("默认排序", sort, BrowseSort.entries, { it.label }, onSort)
+        Text(
+            if (displayMode == BrowseDisplayMode.CAROUSEL) "左右滑动逐张查看相机和手机文件。"
+            else "相机和手机文件共用这些设置。",
+            color = PaperDim, fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp),
+        )
+    }
+    Spacer(Modifier.height(12.dp))
+    NikonCard(contentPadding = 16) {
+        SettingSwitch(
+            title = "缩略图格式标签",
+            subtitle = "显示 JPG、RAW 等文件格式。",
+            checked = showBadges,
+            onCheckedChange = onBadges,
+        )
+        HorizontalDivider(color = NikonLinkTheme.colors.line, modifier = Modifier.padding(vertical = 16.dp))
+        SettingSwitch(
+            title = "RAW 使用相机缩略图",
+            subtitle = "RAW 只下载完整文件不解码；预览统一用相机内嵌 JPEG 缩略图。",
+            checked = rawThumbs,
+            onCheckedChange = onRawThumbs,
+        )
+        HorizontalDivider(
+            color = NikonLinkTheme.colors.line,
+            modifier = Modifier.padding(vertical = 16.dp),
+        )
+        SettingSwitch(
+            title = "仅收藏滤镜",
+            subtitle = "开启后，从全屏看图进入云创只显示已收藏的云创滤镜。",
+            checked = favoritesOnly,
+            onCheckedChange = onFavoritesOnly,
+        )
+    }
+}
+
+@Composable
+private fun <T> SettingsSelectRow(
+    title: String,
+    selected: T,
+    options: List<T>,
+    label: (T) -> String,
+    onSelect: (T) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable { expanded = true },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(title, color = Paper, fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Text(label(selected), color = NikonYellow, fontSize = 13.sp)
+            Icon(Icons.Rounded.ArrowDropDown, contentDescription = null, tint = PaperDim)
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.background(InkRaised),
+        ) {
+            options.forEach { option ->
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            label(option),
+                            color = if (option == selected) NikonYellow else Paper,
+                            fontSize = 13.sp,
+                        )
+                    },
+                    onClick = {
+                        onSelect(option)
+                        expanded = false
+                    },
+                    trailingIcon = {
+                        if (option == selected) {
+                            Icon(Icons.Rounded.Check, contentDescription = "已选择", tint = NikonYellow)
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun StoragePanel(
     deleteLocalCopies: Boolean,
     onDeleteLocalCopies: (Boolean) -> Unit,
+    downloadLocation: DownloadLocation,
+    customDownloadPath: String,
+    onDownloadLocation: (DownloadLocation) -> Unit,
+    onCustomDownloadPath: (String) -> Unit,
     onClearRecords: () -> Unit,
     onResetAll: () -> Unit,
 ) {
+    val customValid = normalizeMediaFolder(customDownloadPath) != null
     NikonCard {
-        Text("保存位置", color = Paper, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        Text("下载文件位置", color = Paper, fontSize = 14.sp, fontWeight = FontWeight.Medium)
         Spacer(Modifier.height(4.dp))
-        Text("Pictures/NikonLink · Movies/NikonLink", color = PaperDim, fontSize = 11.sp)
+        Text(
+            "新下载的照片和视频会保存到这里；切换位置不会移动已下载文件。",
+            color = PaperDim,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+        )
+        Spacer(Modifier.height(12.dp))
+        DownloadLocationSelect(
+            selected = downloadLocation,
+            customPath = customDownloadPath,
+            onSelect = onDownloadLocation,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = downloadLocation.summary(customDownloadPath),
+            color = if (downloadLocation == DownloadLocation.CUSTOM && !customValid) Ember else PaperDim,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+        )
+        if (downloadLocation == DownloadLocation.CUSTOM) {
+            Spacer(Modifier.height(10.dp))
+            OutlinedTextField(
+                value = customDownloadPath,
+                onValueChange = onCustomDownloadPath,
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("自定义相对路径") },
+                placeholder = { Text("Pictures/NikonLink") },
+                supportingText = {
+                    Text(
+                        if (customDownloadPath.isNotBlank() && !customValid) {
+                            "请输入 Pictures/…、DCIM/… 或 Downloads/… 下的有效路径"
+                        } else {
+                            "可填 Pictures/Trips，也可只填文件夹名（自动放到 Pictures 下）"
+                        },
+                        fontSize = 10.sp,
+                    )
+                },
+                singleLine = true,
+                isError = customDownloadPath.isNotBlank() && !customValid,
+            )
+        }
         HorizontalDivider(color = NikonLinkTheme.colors.line, modifier = Modifier.padding(vertical = 16.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -688,6 +925,77 @@ private fun StoragePanel(
         ActionRow("清除下载记录", "只忘记哪些文件已下载，不删除相册里的文件", onClearRecords)
         Spacer(Modifier.height(14.dp))
         ActionRow("重置连接与全部记录", "清空 SSID/密码、偏好与断点文件", onResetAll)
+    }
+}
+
+@Composable
+private fun DownloadLocationSelect(
+    selected: DownloadLocation,
+    customPath: String,
+    onSelect: (DownloadLocation) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Ink)
+                .border(1.dp, NikonLinkTheme.colors.line, RoundedCornerShape(12.dp))
+                .clickable { expanded = true }
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                selected.title,
+                color = Paper,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                selected.summary(customPath),
+                color = PaperDim,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 160.dp),
+            )
+            Spacer(Modifier.width(4.dp))
+            Icon(Icons.Rounded.ArrowDropDown, contentDescription = "选择下载位置", tint = PaperDim)
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.background(InkRaised),
+        ) {
+            DownloadLocation.entries.forEach { option ->
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(option.title, color = Paper, fontSize = 13.sp)
+                            Text(
+                                option.summary(customPath),
+                                color = PaperDim,
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    },
+                    onClick = {
+                        onSelect(option)
+                        expanded = false
+                    },
+                    trailingIcon = {
+                        if (option == selected) {
+                            Icon(Icons.Rounded.Check, contentDescription = "已选择", tint = NikonYellow)
+                        }
+                    },
+                )
+            }
+        }
     }
 }
 
@@ -803,7 +1111,14 @@ private fun SettingsRow(title: String, value: String, onClick: () -> Unit) {
             fontSize = 15.sp,
             fontWeight = FontWeight.Medium,
         )
-        Text(value, color = NikonLinkTheme.colors.dim, fontSize = 12.sp)
+        Text(
+            value,
+            color = NikonLinkTheme.colors.dim,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 170.dp),
+        )
         Spacer(Modifier.width(4.dp))
         Icon(
             Icons.Rounded.ChevronRight,

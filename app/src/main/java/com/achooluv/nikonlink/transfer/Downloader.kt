@@ -3,7 +3,6 @@ package com.achooluv.nikonlink.transfer
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
-import android.os.Environment
 import android.provider.MediaStore
 import com.achooluv.nikonlink.Diagnostics
 import com.achooluv.nikonlink.camera.CameraFile
@@ -260,7 +259,7 @@ class Downloader(
                     throw IOException("大小校验失败：${part.length()} ≠ ${file.size}")
                 }
 
-                // Publish to the system gallery (Pictures/Movies → NikonLink).
+                // Publish to the configured system-gallery folder.
                 lastUri = publish(file, part).toString()
                 part.delete()
                 settings.markImported(file.handle, file.size)
@@ -301,7 +300,7 @@ class Downloader(
         else -> e.message ?: e.javaClass.simpleName
     }
 
-    /** Copies the finished part file into MediaStore under Pictures|Movies/NikonLink. */
+    /** Copies the finished part file into MediaStore under the configured download folder. */
     private fun publish(file: CameraFile, part: File): Uri {
         val resolver = context.contentResolver
         val isVideo = file.kind == FileKind.MOVIE
@@ -310,8 +309,7 @@ class Downloader(
         } else {
             MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         }
-        val relativePath = (if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES) +
-            File.separator + "NikonLink"
+        val relativePath = if (isVideo) settings.videoRelativePath() else settings.imageRelativePath()
 
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, uniqueDisplayName(file.name) { candidate ->

@@ -3,7 +3,9 @@
 package com.achooluv.nikonlink.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.size
@@ -124,13 +127,23 @@ fun ThinProgress(fraction: Float, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun ScreenHeader(title: String, subtitle: String? = null) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
-        Text(title, color = Paper, fontSize = 26.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp)
-        if (subtitle != null) {
-            Spacer(Modifier.height(4.dp))
-            Text(subtitle, color = NikonLinkTheme.colors.dim, fontSize = 13.sp, lineHeight = 18.sp)
+fun ScreenHeader(
+    title: String,
+    subtitle: String? = null,
+    trailing: @Composable () -> Unit = {},
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, color = Paper, fontSize = 26.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp)
+            if (subtitle != null) {
+                Spacer(Modifier.height(4.dp))
+                Text(subtitle, color = NikonLinkTheme.colors.dim, fontSize = 13.sp, lineHeight = 18.sp)
+            }
         }
+        trailing()
     }
 }
 
@@ -155,23 +168,28 @@ fun ModeSelectorRow(
     Row(
         modifier
             .fillMaxWidth()
-            .background(InkRaised, RoundedCornerShape(14.dp))
-            .alpha(if (enabled) 1f else 0.45f)
-            .padding(4.dp),
+            .alpha(if (enabled) 1f else 0.62f)
+            .clip(RoundedCornerShape(13.dp))
+            .background(InkRaised)
+            .selectableGroup()
+            .padding(3.dp),
     ) {
         com.achooluv.nikonlink.data.ConnectMode.entries.forEach { option ->
             val selected = option == mode
             Box(
                 Modifier
                     .weight(1f)
-                    .height(36.dp)
-                    .clip(RoundedCornerShape(11.dp))
+                    .heightIn(min = 36.dp)
+                    .clip(RoundedCornerShape(10.dp))
                     .background(if (selected) NikonYellow else Color.Transparent)
-                    .clickable(enabled = enabled) { onChange(option) },
+                    .selectable(selected, enabled = enabled, role = Role.RadioButton) {
+                        if (!selected) onChange(option)
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     option.shortLabel,
+                    textAlign = TextAlign.Center,
                     color = if (selected) Color(0xFF161200) else PaperDim,
                     fontSize = 12.sp,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,

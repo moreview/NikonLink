@@ -130,7 +130,13 @@ class CameraWifi(private val context: Context) {
     @Suppress("DEPRECATION")
     private fun scanWpa3Hint(ssid: String): Boolean? {
         val wifi = context.getSystemService(WifiManager::class.java) ?: return null
-        val results = runCatching { wifi.scanResults }.getOrNull() ?: return null
+        val results = try {
+            wifi.scanResults
+        } catch (_: SecurityException) {
+            return null // Permission revoked while the hotspot screen was open.
+        } catch (_: RuntimeException) {
+            return null // Some devices reject scans while Wi-Fi is switching networks.
+        }
         val capabilities = results.filter { it.SSID == ssid }.map { it.capabilities }
         return Wpa3Policy.preference(Build.VERSION.SDK_INT, capabilities.ifEmpty { null })
     }

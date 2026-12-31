@@ -44,7 +44,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,15 +97,14 @@ fun FilterPreviewScreen(
     imageUri: android.net.Uri,
     favoritesOnly: Boolean,
     onClose: () -> Unit,
+    onApply: (Map<String, String>) -> Unit,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
     var catalog by remember { mutableStateOf<List<CloudRecipe>?>(null) }
     var source by remember { mutableStateOf<Bitmap?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var showOriginal by remember { mutableStateOf(false) }
-    var saving by remember { mutableStateOf(false) }
     var paramsError by remember { mutableStateOf<String?>(null) }
     var currentParams by remember { mutableStateOf<Map<String, String>?>(null) }
     var mainImage by remember { mutableStateOf<Bitmap?>(null) }
@@ -377,42 +375,10 @@ fun FilterPreviewScreen(
                     contentAlignment = Alignment.Center,
                 ) { Text("按住对比原图", color = PaperDim, fontSize = 12.sp) }
                 Button(
-                    onClick = {
-                        val recipe = current ?: return@Button
-                        val params = currentParams ?: return@Button
-                        val src = source ?: return@Button
-                        saving = true
-                        scope.launch {
-                            try {
-                                val full = withContext(Dispatchers.IO) {
-                                    RecipeFilter.decode(context, imageUri, 6000)
-                                } ?: src
-                                val output = withContext(Dispatchers.Default) {
-                                    RecipeFilter.apply(full, params)
-                                }
-                                val name = "NikonLink_" + (recipe.cameraName.ifBlank { recipe.id }) +
-                                    "_" + System.currentTimeMillis() + ".jpg"
-                                val ok = RecipeFilter.saveToGallery(context, output, name)
-                                if (output !== full) output.recycle()
-                                if (full !== src) full.recycle()
-                                Toast.makeText(
-                                    context,
-                                    if (ok) "已保存到相册" else "保存失败",
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                            } finally {
-                                saving = false
-                            }
-                        }
-                    },
-                    enabled = !saving && currentParams != null && paramsError == null,
+                    onClick = { currentParams?.let(onApply) },
+                    enabled = currentParams != null && paramsError == null && mainImage != null,
                     modifier = Modifier.height(44.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = NikonYellow,
-                        contentColor = Color(0xFF161200),
-                    ),
-                ) { Text(if (saving) "保存中…" else "保存 JPEG", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                ) { Text("应用到修图", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
             }
             Text(
                 "点击切换滤镜 · 收藏后自动同步云创",

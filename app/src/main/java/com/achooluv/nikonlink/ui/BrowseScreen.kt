@@ -5,6 +5,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -19,23 +21,39 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items as lazyItems
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.ViewCarousel
+import androidx.compose.material.icons.rounded.ViewList
+import androidx.compose.material.icons.rounded.Sell
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -59,7 +77,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.zIndex
+import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -70,11 +90,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.achooluv.nikonlink.ConnState
 import com.achooluv.nikonlink.NikonLinkRepository
+import com.achooluv.nikonlink.PhoneMedia
 import com.achooluv.nikonlink.camera.CameraFile
 import com.achooluv.nikonlink.camera.FileKind
 import com.achooluv.nikonlink.camera.formatBytes
 import com.achooluv.nikonlink.camera.formatEta
 import com.achooluv.nikonlink.camera.formatSpeed
+import com.achooluv.nikonlink.data.BrowseDisplayMode
+import com.achooluv.nikonlink.data.BrowseSort
 
 private enum class LibraryFilter(val label: String) {
     ALL("全部"),
@@ -85,29 +108,40 @@ private enum class LibraryFilter(val label: String) {
     MARKED("相机标记"),
 }
 
+private enum class BrowseSource(val label: String) {
+    CAMERA("相机机内"),
+    PHONE("手机机内"),
+}
+
 /**
  * Bounded bitmap cache for the grid. Evicted cells fall back to the repository's
  * byte cache and are decoded again on demand, so scrolling a 5000-shot card
  * cannot balloon into hundreds of megabytes of bitmaps.
  */
 private object BrowseThumbCache {
-    val store = ThumbStore()
+    val store = ThumbStore<Int>()
 }
 
-private class ThumbStore(private val maxBytes: Long = 32L * 1024 * 1024) {
+private object PhoneThumbCache {
+    val store = ThumbStore<String>()
+}
+
+private class ThumbStore<K>(private val maxBytes: Long = 32L * 1024 * 1024) {
     /**
      * One snapshot state per handle: a freshly decoded bitmap only invalidates the
      * cell that owns it, instead of every visible cell (a single SnapshotStateMap
      * would invalidate all readers on each put).
      */
-    private val states = HashMap<Int, MutableState<Bitmap?>>()
-    private val order = LinkedHashMap<Int, Long>(32, 0.75f, true)
+    private val states = HashMap<K, MutableState<Bitmap?>>()
+    private val order = LinkedHashMap<K, Long>(32, 0.75f, true)
     private var used = 0L
 
-    fun state(handle: Int): MutableState<Bitmap?> =
+    fun state(handle: K): MutableState<Bitmap?> =
         states.getOrPut(handle) { mutableStateOf(null) }
 
-    fun put(handle: Int, bitmap: Bitmap) {
+    fun peek(handle: K): Bitmap? = states[handle]?.value
+
+    fun put(handle: K, bitmap: Bitmap) {
         val size = bitmap.byteCount.toLong()
         used += size - (order[handle] ?: 0L)
         order[handle] = size
@@ -115,7 +149,7 @@ private class ThumbStore(private val maxBytes: Long = 32L * 1024 * 1024) {
         trim()
     }
 
-    fun markEmpty(handle: Int) {
+    fun markEmpty(handle: K) {
         states.remove(handle)?.value = null
         order.remove(handle)?.let { used -= it }
     }
@@ -142,8 +176,8 @@ private data class LibraryItem(
     val size: Long get() = files.sumOf { it.size }
 }
 
-private fun buildItems(source: List<CameraFile>): List<LibraryItem> =
-    source.groupBy { it.name.substringBeforeLast('.', it.name) }
+private fun buildItems(source: List<CameraFile>, sort: BrowseSort): List<LibraryItem> {
+    val grouped = source.groupBy { it.name.substringBeforeLast('.', it.name) }
         .map { (key, group) ->
             val jpg = group.firstOrNull { it.kind == FileKind.JPEG }
             val raw = group.firstOrNull { it.kind == FileKind.RAW }
@@ -155,10 +189,15 @@ private fun buildItems(source: List<CameraFile>): List<LibraryItem> =
                 else -> LibraryItem(key, group, group.first(), "JPG")
             }
         }
-        .sortedByDescending { it.primary.handle }
+    return sort.sort(
+        grouped,
+        timeOf = { it.primary.captureTime },
+        nameOf = { it.name },
+    )
+}
 
 @Composable
-fun BrowseScreen(repo: NikonLinkRepository, onFilterImage: (android.net.Uri) -> Unit) {
+internal fun BrowseScreen(repo: NikonLinkRepository, onEdit: (android.net.Uri) -> Unit, onView: (GallerySet) -> Unit) {
     val state by repo.state.collectAsStateWithLifecycle()
     val files by repo.files.collectAsStateWithLifecycle()
     val busy by repo.libraryBusy.collectAsStateWithLifecycle()
@@ -167,30 +206,47 @@ fun BrowseScreen(repo: NikonLinkRepository, onFilterImage: (android.net.Uri) -> 
     val queue by repo.transferQueue.collectAsStateWithLifecycle()
     val queueBusy by repo.queueBusy.collectAsStateWithLifecycle()
     val queueSupported by repo.queueSupported.collectAsStateWithLifecycle()
-    val deleting by repo.deleteState.map { it.active }.distinctUntilChanged()
+    val deleting by remember(repo) { repo.deleteState.map { it.active }.distinctUntilChanged() }
         .collectAsStateWithLifecycle(initialValue = false)
     val transferHandles by repo.transferHandles.collectAsStateWithLifecycle()
+    val phoneFiles by repo.phoneFiles.collectAsStateWithLifecycle()
+    val phoneBusy by repo.phoneBusy.collectAsStateWithLifecycle()
+    val defaultSort by repo.settings.browseSort.collectAsStateWithLifecycle()
+    var browseSort by remember(defaultSort) { mutableStateOf(defaultSort) }
+    val browseDisplayMode by repo.settings.browseDisplayMode.collectAsStateWithLifecycle()
+    val browseColumns by repo.settings.browseColumns.collectAsStateWithLifecycle()
+    val downloadLocation by repo.settings.downloadLocation.collectAsStateWithLifecycle()
+    val customDownloadPath by repo.settings.customDownloadPath.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
 
-    var filter by remember { mutableStateOf(LibraryFilter.ALL) }
+    var browseSource by rememberSaveable { mutableStateOf(BrowseSource.CAMERA) }
+    var filter by rememberSaveable { mutableStateOf(LibraryFilter.ALL) }
     var selection by remember { mutableStateOf(setOf<String>()) }
     var pendingDelete by remember { mutableStateOf<List<CameraFile>?>(null) }
     val thumbs = BrowseThumbCache.store
+    val showBadges by repo.settings.showFileBadges.collectAsStateWithLifecycle()
+    val rawThumbs by repo.settings.showRawThumbnails.collectAsStateWithLifecycle()
 
     val connected = state is ConnState.Connected
+    val connecting = state is ConnState.Connecting || state is ConnState.Reconnecting
     // Grouping is independent of download state; rebuilding it on every finished
     // file would re-group the whole page once per transfer.
-    val items = remember(files) { buildItems(files) }
-    val queueItems = remember(queue) { buildItems(queue) }
-    val importedKeys = remember(items, importsRev) {
-        items
+    val items = remember(files, browseSort) { buildItems(files, browseSort) }
+    val queueItems = remember(queue, browseSort) { buildItems(queue, browseSort) }
+    val sortedPhoneFiles = remember(phoneFiles, browseSort) {
+        browseSort.sort(phoneFiles, timeOf = { it.modifiedAt }, nameOf = { it.name })
+    }
+    val largePreview = browseDisplayMode == BrowseDisplayMode.CAROUSEL
+    val marked = filter == LibraryFilter.MARKED
+    val source = if (marked) queueItems else items
+    val importedKeys = remember(source, importsRev) {
+        source
             .filter { item -> item.files.all { repo.isImported(it) } }
             .map { it.key }
             .toSet()
     }
-    val visible = remember(items, queueItems, filter, importedKeys) {
-        val source = if (filter == LibraryFilter.MARKED) queueItems else items
+    val visible = remember(source, filter, importedKeys) {
         source.filter { item ->
             when (filter) {
                 LibraryFilter.ALL, LibraryFilter.MARKED -> true
@@ -205,9 +261,65 @@ fun BrowseScreen(repo: NikonLinkRepository, onFilterImage: (android.net.Uri) -> 
         visible.filter { it.key in selection }
     }
 
-    LaunchedEffect(filter, connected) {
+    LaunchedEffect(filter, connected, browseSource) {
         selection = emptySet()
-        if (connected && filter == LibraryFilter.MARKED) repo.refreshTransferQueue()
+        if (browseSource == BrowseSource.CAMERA) {
+            if (connected && filter == LibraryFilter.MARKED) repo.refreshTransferQueue()
+        }
+    }
+    LaunchedEffect(browseSource, importsRev, downloadLocation, customDownloadPath) {
+        if (browseSource == BrowseSource.PHONE) repo.refreshPhoneLibrary()
+    }
+
+    fun openGallery(id: String) {
+        val entries = if (browseSource == BrowseSource.PHONE) {
+            sortedPhoneFiles.filter { it.kind == FileKind.JPEG }.map { GalleryPhoto(it.uri, it.name, android.net.Uri.parse(it.uri)) }
+        } else visible.mapNotNull { item ->
+            item.files.firstOrNull { it.kind == FileKind.JPEG }?.let { GalleryPhoto(item.key, it.name, camera = it) }
+        }
+        val index = entries.indexOfFirst { it.id == id }
+        if (index >= 0) onView(GallerySet(entries, index))
+    }
+    androidx.activity.compose.BackHandler(enabled = selection.isNotEmpty()) { selection = emptySet() }
+    val toggleCameraSelection: (LibraryItem) -> Unit = { item ->
+        selection = if (item.key in selection) selection - item.key else selection + item.key
+    }
+    val cameraThumbnail: suspend (LibraryItem) -> ByteArray? = { item ->
+        repo.thumbnail(item.primary.handle)
+            ?: if (item.primary.kind == FileKind.MOVIE && repo.isImported(item.primary)) {
+                repo.videoPoster(item.primary.name)
+            } else null
+    }
+    val cameraPlayAction: (LibraryItem) -> (() -> Unit)? = { item ->
+        if (item.key in importedKeys && !busy && item.primary.kind != FileKind.RAW) {
+            val action: () -> Unit = {
+                if (item.primary.kind == FileKind.MOVIE) {
+                    scope.launch {
+                        if (!repo.openMedia(item.primary)) {
+                            android.widget.Toast.makeText(
+                                context,
+                                "找不到本地文件，请先下载",
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }
+                } else {
+                    val jpg = item.files.firstOrNull { it.kind == FileKind.JPEG }
+                        ?: item.primary.takeIf { it.kind == FileKind.JPEG }
+                    scope.launch {
+                        val uri = jpg?.let { repo.imageUriFor(it) }
+                        if (uri == null) {
+                            android.widget.Toast.makeText(
+                                context,
+                                "这条没有本地 JPG，无法修图",
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        } else onEdit(uri)
+                    }
+                }
+            }
+            action
+        } else null
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -215,245 +327,330 @@ fun BrowseScreen(repo: NikonLinkRepository, onFilterImage: (android.net.Uri) -> 
             Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(Modifier.weight(1f)) {
-                Text("浏览", color = Paper, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    when {
-                        !connected -> "相机未连接"
-                        busy && files.isEmpty() -> "正在读取存储卡…"
-                        filter == LibraryFilter.MARKED ->
-                            if (queueSupported) "相机上标记了 ${queue.size} 个 · 按相机 i 键可标记" else "这台相机不支持标记队列"
-                        filter == LibraryFilter.NEW -> "${visible.size} 个未下载 · 可全选后一键下载"
-                        else -> "${visible.size} 个文件 · 预览使用相机 JPEG 缩略图"
-                    },
-                    color = NikonLinkTheme.colors.dim,
-                    fontSize = 12.sp,
-                )
-            }
-            if (connected && visible.isNotEmpty()) {
-                TextButton(onClick = { selection = visible.map { it.key }.toSet() }) {
-                    Text("全选", color = PaperDim, fontSize = 12.sp)
-                }
-            }
+            Text("浏览", color = Paper, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.weight(1f))
             IconButton(
-                onClick = {
-                    if (filter == LibraryFilter.MARKED) repo.refreshTransferQueue() else repo.refreshLibrary()
-                },
-                enabled = connected && !busy && !queueBusy,
+                onClick = { repo.settings.setShowFileBadges(!showBadges) },
+                modifier = Modifier.browseTool(showBadges),
             ) {
-                if (busy) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = NikonYellow,
-                    )
-                } else {
-                    Icon(
-                        Icons.Rounded.Refresh,
-                        contentDescription = "刷新",
-                        tint = if (connected) Paper else PaperDim,
-                    )
-                }
+                Icon(Icons.Rounded.Sell, if (showBadges) "隐藏格式标签" else "显示格式标签",
+                    tint = if (showBadges) NikonYellow else PaperDim, modifier = Modifier.size(19.dp))
             }
+            Spacer(Modifier.width(4.dp))
+            BrowseMenuButton(
+                icon = when (browseDisplayMode) {
+                    BrowseDisplayMode.GRID -> Icons.Rounded.GridView
+                    BrowseDisplayMode.CAROUSEL -> Icons.Rounded.ViewCarousel
+                    BrowseDisplayMode.LIST -> Icons.Rounded.ViewList
+                },
+                title = "显示模式", selected = browseDisplayMode, options = BrowseDisplayMode.entries,
+                label = { it.label }, onSelect = repo.settings::setBrowseDisplayMode,
+            )
+            Spacer(Modifier.width(4.dp))
+            BrowseMenuButton(
+                icon = Icons.AutoMirrored.Rounded.Sort, title = "排序", selected = browseSort,
+                options = BrowseSort.entries, label = { it.label }, onSelect = { browseSort = it },
+            )
+            Spacer(Modifier.width(4.dp))
+            BrowseRefreshButton(
+                source = browseSource,
+                connected = connected,
+                busy = if (browseSource == BrowseSource.CAMERA) busy || queueBusy || connecting else phoneBusy,
+                onClick = {
+                    when {
+                        browseSource == BrowseSource.PHONE -> repo.refreshPhoneLibrary()
+                        connected -> {
+                            if (filter == LibraryFilter.MARKED) repo.refreshTransferQueue()
+                            else repo.refreshLibrary()
+                        }
+                        !connecting -> repo.connect()
+                    }
+                },
+            )
+            Spacer(Modifier.width(4.dp))
+            BrowseSourceButton(
+                source = browseSource,
+                onChange = {
+                    if (browseSource != it) {
+                        browseSource = it
+                        selection = emptySet()
+                    }
+                },
+            )
         }
 
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(start = 20.dp, end = 12.dp, top = 8.dp, bottom = 8.dp)
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            LibraryFilter.entries.forEach { f ->
-                FilterChip(
-                    selected = filter == f,
-                    onClick = { filter = f },
-                    label = { Text(f.label, fontSize = 11.sp) },
-                    modifier = Modifier.height(30.dp),
-                    shape = RoundedCornerShape(9.dp),
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = NikonLinkTheme.colors.card,
-                        labelColor = PaperDim,
-                        selectedContainerColor = NikonYellow,
-                        selectedLabelColor = Color(0xFF161200),
-                    ),
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
+        if (browseSource == BrowseSource.CAMERA) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 12.dp, top = 8.dp, bottom = 8.dp)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                LibraryFilter.entries.forEach { f ->
+                    FilterChip(
                         selected = filter == f,
-                        borderColor = NikonLinkTheme.colors.line,
-                        selectedBorderColor = NikonYellow,
-                    ),
-                )
+                        onClick = { filter = f },
+                        label = { Text(f.label, fontSize = 11.sp) },
+                        modifier = Modifier.height(30.dp),
+                        shape = RoundedCornerShape(9.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = NikonLinkTheme.colors.card,
+                            labelColor = PaperDim,
+                            selectedContainerColor = NikonYellow,
+                            selectedLabelColor = Color(0xFF161200),
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = filter == f,
+                            borderColor = NikonLinkTheme.colors.line,
+                            selectedBorderColor = NikonYellow,
+                        ),
+                    )
+                }
+                if (connected && visible.isNotEmpty()) {
+                    TextButton(
+                        onClick = { selection = visible.map { it.key }.toSet() },
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                        modifier = Modifier.height(30.dp),
+                    ) {
+                        Text("全选", color = NikonYellow, fontSize = 11.sp)
+                    }
+                }
             }
+        } else {
+            Spacer(Modifier.height(8.dp))
         }
 
-        Box(Modifier.weight(1f)) {
-            if (!connected) {
-                EmptyState("先连接相机", "连接成功后，这里会显示存储卡里的照片、视频与 RAW。")
-            } else if (visible.isEmpty() && busy) {
-                SkeletonGrid()
-            } else if (visible.isEmpty() && !busy) {
-                if (filter == LibraryFilter.MARKED) {
-                    EmptyState(
-                        if (queueSupported) "相机上没有标记" else "这台相机不支持标记队列",
-                        if (queueSupported) {
-                            "在相机上按 i 键（或回放菜单）选择「发送到智能设备」，再回来点右上角刷新。"
-                        } else {
-                            "改用「全部」手动挑选，或在设置里打开自动拉取。"
-                        },
-                    )
+        key(browseSource, filter, browseSort, browseDisplayMode) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                if (browseSource == BrowseSource.PHONE) {
+                    when {
+                        sortedPhoneFiles.isEmpty() && phoneBusy -> LibraryLoading(browseDisplayMode, browseColumns)
+                        sortedPhoneFiles.isEmpty() -> EmptyState(
+                            "手机里还没有下载文件",
+                            "下载位置为 ${downloadLocation.summary(customDownloadPath)}，下载后可在此刷新。",
+                        )
+                        else -> MediaLibrary(sortedPhoneFiles, browseDisplayMode, browseColumns, { it.uri }) { media ->
+                            val open: () -> Unit = {
+                                scope.launch {
+                                    if (!repo.openPhoneMedia(media)) {
+                                        android.widget.Toast.makeText(context, "无法打开该文件", android.widget.Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                            val movie = media.kind == FileKind.MOVIE
+                            MediaCell(
+                                mode = browseDisplayMode,
+                                columns = browseColumns,
+                                name = media.name,
+                                size = media.size,
+                                badge = phoneBadge(media.kind).takeIf { showBadges },
+                                bitmap = rememberPhoneThumbnail(media, PhoneThumbCache.store, repo, largePreview),
+                                movie = movie,
+                                onClick = if (media.kind == FileKind.JPEG) ({ openGallery(media.uri) }) else open,
+                                action = when (media.kind) {
+                                    FileKind.MOVIE -> open
+                                    FileKind.JPEG -> ({ onEdit(android.net.Uri.parse(media.uri)) })
+                                    else -> null
+                                },
+                            )
+                        }
+                    }
+                } else if (!connected) {
+                    EmptyState("先连接相机", "连接成功后，这里会显示存储卡里的照片、视频与 RAW。")
+                } else if (visible.isEmpty() && (if (marked) queueBusy else busy)) {
+                    LibraryLoading(browseDisplayMode, browseColumns)
+                } else if (visible.isEmpty()) {
+                    if (marked) {
+                        EmptyState(
+                            if (queueSupported) "相机上没有标记" else "这台相机不支持标记队列",
+                            if (queueSupported) "在相机上按 i 键（或回放菜单）选择「发送到智能设备」，再回来点右上角刷新。"
+                            else "改用「全部」手动挑选，或在设置里打开自动拉取。",
+                        )
+                    } else {
+                        EmptyState("没有可下载的文件", "换个筛选条件，或在相机上拍一张再刷新。")
+                    }
                 } else {
-                    EmptyState("没有可下载的文件", "换个筛选条件，或在相机上拍一张再刷新。")
-                }
-            } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 130.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    items(visible, key = { it.key }) { item ->
-                        ThumbCell(
-                            item = item,
-                            store = thumbs,
+                    MediaLibrary(
+                        files = visible,
+                        mode = browseDisplayMode,
+                        columns = browseColumns,
+                        fileKey = { it.key },
+                        hasMore = hasMore && !marked,
+                        busy = busy,
+                        onLoadMore = { repo.loadMore() },
+                    ) { item ->
+                        MediaCell(
+                            mode = browseDisplayMode,
+                            columns = browseColumns,
+                            name = item.name,
+                            size = item.size,
+                            badge = item.badge.takeIf { showBadges },
+                            bitmap = if (item.primary.kind == FileKind.RAW && !rawThumbs) null else {
+                                rememberCameraThumbnail(item, thumbs, largePreview) { cameraThumbnail(item) }
+                            },
+                            movie = item.primary.kind == FileKind.MOVIE,
+                            onClick = {
+                                if (selection.isNotEmpty() || item.primary.kind != FileKind.JPEG) toggleCameraSelection(item)
+                                else openGallery(item.key)
+                            },
+                            onLongClick = { toggleCameraSelection(item) },
+                            action = cameraPlayAction(item),
                             selected = item.key in selection,
                             imported = item.key in importedKeys,
                             downloading = item.files.any { it.handle in transferHandles },
-                            load = {
-                                repo.thumbnail(item.primary.handle)
-                                    ?: if (item.primary.kind == FileKind.MOVIE && repo.isImported(item.primary)) {
-                                        repo.videoPoster(item.primary.name)
-                                    } else null
-                            },
                             enabled = !busy && !deleting,
-                            onClick = {
-                                selection = if (item.key in selection) {
-                                    selection - item.key
-                                } else {
-                                    selection + item.key
-                                }
-                            },
-                            onPlay = if (item.key in importedKeys && !busy) {
-                                {
-                                    if (item.primary.kind == FileKind.MOVIE) {
-                                        scope.launch {
-                                            if (!repo.openMedia(item.primary)) {
-                                                android.widget.Toast.makeText(
-                                                    context,
-                                                    "找不到本地文件，请先下载",
-                                                    android.widget.Toast.LENGTH_SHORT,
-                                                ).show()
-                                            }
-                                        }
-                                    } else {
-                                        val jpg = item.files.firstOrNull { it.kind == FileKind.JPEG }
-                                            ?: item.primary.takeIf { it.kind == FileKind.JPEG }
-                                        scope.launch {
-                                            val uri = jpg?.let { repo.imageUriFor(it) }
-                                            if (uri == null) {
-                                                android.widget.Toast.makeText(
-                                                    context,
-                                                    "这条没有本地 JPG，无法套用滤镜",
-                                                    android.widget.Toast.LENGTH_SHORT,
-                                                ).show()
-                                            } else onFilterImage(uri)
-                                        }
-                                    }
-                                }
-                            } else null,
                         )
-                    }
-
-                    item(span = { GridItemSpan(maxLineSpan) }) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                            horizontalArrangement = Arrangement.Center,
-                        ) {
-                            if (hasMore) {
-                                TextButton(onClick = { repo.loadMore() }, enabled = !busy) {
-                                    Text(if (busy) "加载中…" else "加载更多", color = NikonYellow, fontSize = 13.sp)
-                                }
-                            } else if (visible.isNotEmpty()) {
-                                Text("已经是全部文件", color = PaperDim, fontSize = 11.sp)
-                            }
-                        }
                     }
                 }
             }
+        }
 
-            Column(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .zIndex(2f)
-                    .padding(bottom = if (selection.isNotEmpty()) 92.dp else 8.dp),
-            ) {
-                TransferStatusArea(repo)
-                DeleteStatusHost(repo)
-            }
+        TransferStatusArea(repo)
+        DeleteStatusHost(repo)
+        if (selection.isNotEmpty()) {
+            SelectionBar(
+                count = selection.size,
+                bytes = selectedItems.sumOf { it.size },
+                onClear = { selection = emptySet() },
+                enabled = !busy && !deleting,
+                onDownload = {
+                    repo.download(selectedItems.flatMap { it.files })
+                    selection = emptySet()
+                },
+                onDelete = {
+                    pendingDelete = selectedItems.flatMap { it.files }
+                },
+            )
+        }
 
-            if (selection.isNotEmpty()) {
-                SelectionBar(
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                    count = selection.size,
-                    bytes = selectedItems.sumOf { it.size },
-                    onClear = { selection = emptySet() },
-                    enabled = !busy && !deleting,
-                    onDownload = {
-                        repo.download(selectedItems.flatMap { it.files })
+        pendingDelete?.let { files ->
+            AlertDialog(
+                onDismissRequest = { pendingDelete = null },
+                containerColor = InkRaised,
+                title = {
+                    Text(
+                        "从相机删除 ${files.size} 个文件？",
+                        color = Paper, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        files.take(8).chunked(2).forEach { pair ->
+                            Row(Modifier.fillMaxWidth()) {
+                                pair.forEach { file ->
+                                    Text(
+                                        file.name,
+                                        color = PaperDim, fontSize = 12.sp,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                if (pair.size == 1) Spacer(Modifier.weight(1f))
+                            }
+                        }
+                        if (files.size > 8) {
+                            Text("等 ${files.size} 个文件", color = PaperDim, fontSize = 11.sp)
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        repo.deleteFromCamera(files, repo.settings.deleteLocalCopies.value)
                         selection = emptySet()
+                        pendingDelete = null
+                    }) {
+                        Text("删除", color = Ember, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingDelete = null }) {
+                        Text("取消", color = PaperDim)
+                    }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun BrowseRefreshButton(
+    source: BrowseSource,
+    connected: Boolean,
+    busy: Boolean,
+    onClick: () -> Unit,
+) {
+    when {
+        busy -> Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                strokeWidth = 2.dp,
+                color = NikonYellow,
+            )
+        }
+        else -> {
+            val offline = source == BrowseSource.CAMERA && !connected
+            IconButton(onClick = onClick, modifier = Modifier.browseTool(false)) {
+                Icon(
+                    if (offline) Icons.Rounded.WifiOff else Icons.Rounded.Refresh,
+                    when {
+                        offline -> "相机未连接，点击重新连接"
+                        source == BrowseSource.PHONE -> "刷新手机文件"
+                        else -> "刷新相机"
                     },
-                    onDelete = {
-                        pendingDelete = selectedItems.flatMap { it.files }
-                    },
+                    tint = if (offline) PaperDim else Paper, modifier = Modifier.size(21.dp),
                 )
             }
+        }
+    }
+}
 
+@Composable
+private fun Modifier.browseTool(active: Boolean) = size(40.dp)
+    .clip(RoundedCornerShape(11.dp))
+    .background(if (active) NikonYellow.copy(alpha = 0.16f) else InkRaised)
 
-            pendingDelete?.let { files ->
-                AlertDialog(
-                    onDismissRequest = { pendingDelete = null },
-                    containerColor = InkRaised,
-                    title = {
+@Composable
+private fun <T> BrowseMenuButton(
+    icon: ImageVector, title: String, selected: T, options: List<T>,
+    label: (T) -> String, onSelect: (T) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        IconButton(
+            onClick = { expanded = true },
+            modifier = Modifier.browseTool(expanded),
+        ) {
+            Icon(
+                icon,
+                contentDescription = title + "：" + label(selected),
+                tint = if (expanded) NikonYellow else Paper,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.background(InkRaised),
+        ) {
+            options.forEach { option ->
+                DropdownMenuItem(
+                    text = {
                         Text(
-                            "从相机删除 ${files.size} 个文件？",
-                            color = Paper, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                            label(option),
+                            color = if (option == selected) NikonYellow else Paper,
+                            fontSize = 13.sp,
+                            fontWeight = if (option == selected) FontWeight.SemiBold else FontWeight.Normal,
                         )
                     },
-                    text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            files.take(8).chunked(2).forEach { pair ->
-                                Row(Modifier.fillMaxWidth()) {
-                                    pair.forEach { file ->
-                                        Text(
-                                            file.name,
-                                            color = PaperDim, fontSize = 12.sp,
-                                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                    }
-                                    if (pair.size == 1) Spacer(Modifier.weight(1f))
-                                }
-                            }
-                            if (files.size > 8) {
-                                Text("等 ${files.size} 个文件", color = PaperDim, fontSize = 11.sp)
-                            }
-                        }
+                    onClick = {
+                        expanded = false
+                        onSelect(option)
                     },
-                    confirmButton = {
-                        TextButton(onClick = {
-                            repo.deleteFromCamera(files, repo.settings.deleteLocalCopies.value)
-                            selection = emptySet()
-                            pendingDelete = null
-                        }) {
-                            Text("删除", color = Ember, fontWeight = FontWeight.Bold)
-                        }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { pendingDelete = null }) {
-                            Text("取消", color = PaperDim)
+                    trailingIcon = {
+                        if (option == selected) {
+                            Icon(Icons.Rounded.Check, contentDescription = "已选中", tint = NikonYellow)
                         }
                     },
                 )
@@ -463,176 +660,300 @@ fun BrowseScreen(repo: NikonLinkRepository, onFilterImage: (android.net.Uri) -> 
 }
 
 @Composable
-private fun SkeletonGrid() {
+private fun BrowseSourceButton(
+    source: BrowseSource,
+    onChange: (BrowseSource) -> Unit,
+) {
+    val phone = source == BrowseSource.PHONE
+    IconButton(
+        onClick = { onChange(if (phone) BrowseSource.CAMERA else BrowseSource.PHONE) },
+        modifier = Modifier.browseTool(phone),
+    ) {
+        Icon(
+            imageVector = if (phone) Icons.Rounded.Smartphone else Icons.Rounded.PhotoCamera,
+            contentDescription = "当前：${source.label}，点击切换存储位置",
+            tint = if (phone) NikonYellow else Paper,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+private fun phoneBadge(kind: FileKind): String = when (kind) {
+    FileKind.MOVIE -> "MOV"
+    FileKind.RAW -> "RAW"
+    FileKind.JPEG -> "JPG"
+    FileKind.OTHER -> "IMG"
+}
+
+@Composable
+private fun <T> MediaLibrary(
+    files: List<T>,
+    mode: BrowseDisplayMode,
+    columns: Int,
+    fileKey: (T) -> String,
+    hasMore: Boolean = false,
+    busy: Boolean = false,
+    onLoadMore: (() -> Unit)? = null,
+    content: @Composable (T) -> Unit,
+) {
+    // Both sources keep the same item identity across refreshes and pagination.
+    val padding = PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 16.dp)
+    val footer: @Composable () -> Unit = {
+        if (hasMore && onLoadMore != null) {
+            TextButton(onClick = onLoadMore, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                Text(if (busy) "加载中…" else "加载更多", color = NikonYellow, fontSize = 13.sp)
+            }
+        }
+    }
+    when (mode) {
+        BrowseDisplayMode.GRID -> {
+            val gap = if (columns >= 4) 2.dp else 4.dp
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(columns),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = padding,
+                horizontalArrangement = Arrangement.spacedBy(gap),
+                verticalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                items(files, key = fileKey) { content(it) }
+                if (hasMore) item(span = { GridItemSpan(maxLineSpan) }) { footer() }
+            }
+        }
+        BrowseDisplayMode.LIST -> LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = padding,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            lazyItems(files, key = fileKey) { content(it) }
+            if (hasMore) item { footer() }
+        }
+        BrowseDisplayMode.CAROUSEL -> {
+            val pager = rememberPagerState { files.size }
+            Column(Modifier.fillMaxSize().padding(bottom = 8.dp)) {
+                HorizontalPager(
+                    state = pager,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    pageSpacing = 12.dp,
+                    key = { fileKey(files[it]) },
+                ) { page ->
+                    Box(Modifier.fillMaxSize()) {
+                        content(files[page])
+                        Text(
+                            "${page + 1} / ${files.size}",
+                            color = Paper,
+                            fontSize = 11.sp,
+                            modifier = Modifier.align(Alignment.TopEnd).padding(10.dp)
+                                .background(Color(0xAA000000), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 9.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+                if (pager.currentPage == files.lastIndex) footer()
+            }
+        }
+    }
+}
+
+@Composable
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+private fun MediaCell(
+    mode: BrowseDisplayMode,
+    columns: Int,
+    name: String,
+    size: Long,
+    badge: String?,
+    bitmap: Bitmap?,
+    movie: Boolean,
+    onClick: () -> Unit,
+    action: (() -> Unit)?,
+    onLongClick: (() -> Unit)? = null,
+    selected: Boolean = false,
+    imported: Boolean? = null,
+    downloading: Boolean = false,
+    enabled: Boolean = true,
+) {
+    val grid = mode == BrowseDisplayMode.GRID
+    val compact = grid && columns >= 4
+    val radius = if (compact) 5.dp else if (grid) 8.dp else 14.dp
+    val shape = RoundedCornerShape(radius)
+    val frame = Modifier.clip(shape)
+        .background(if (selected) NikonYellow.copy(alpha = 0.08f) else InkCard)
+        .border(if (selected) 2.dp else 1.dp, if (selected) NikonYellow else InkLine, shape)
+        .combinedClickable(enabled = enabled, onClick = onClick, onLongClick = onLongClick)
+    val image: @Composable (Modifier) -> Unit = { bounds ->
+        Box(bounds, contentAlignment = Alignment.Center) {
+            if (bitmap != null) {
+                Image(
+                    bitmap.asImageBitmap(), name, Modifier.fillMaxSize(),
+                    contentScale = if (mode == BrowseDisplayMode.CAROUSEL) ContentScale.Fit else ContentScale.Crop,
+                )
+            } else {
+                Text(name.substringAfterLast('.', "IMG").uppercase(), color = PaperDim, fontSize = 11.sp)
+            }
+        }
+    }
+    val button: @Composable () -> Unit = {
+        if (action != null) {
+            IconButton(onClick = action, modifier = Modifier.size(if (grid) 32.dp else 44.dp)) {
+                Icon(
+                    if (movie) Icons.Rounded.PlayArrow else Icons.Rounded.AutoFixHigh,
+                    contentDescription = if (movie) "播放视频" else "修图",
+                    tint = NikonYellow,
+                    modifier = Modifier.size(if (grid) 17.dp else 21.dp),
+                )
+            }
+        }
+    }
+    val details: @Composable (Modifier) -> Unit = { bounds ->
+        Row(bounds, verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    name, color = Paper, fontSize = if (grid) 9.sp else 13.sp,
+                    fontWeight = FontWeight.SemiBold, maxLines = if (grid) 1 else 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    formatBytes(size), color = PaperDim, fontSize = if (grid) 8.5.sp else 11.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                if (!grid && imported != null) {
+                    Text(
+                        when {
+                            downloading -> "下载中"
+                            imported -> "已下载"
+                            else -> "未下载"
+                        },
+                        color = when {
+                            downloading -> NikonYellow
+                            imported -> Mint
+                            else -> PaperDim
+                        },
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+            if (!grid && selected) Icon(Icons.Rounded.Check, "已选择", tint = NikonYellow, modifier = Modifier.size(20.dp))
+            button()
+        }
+    }
+    when (mode) {
+        BrowseDisplayMode.LIST -> Row(
+            Modifier.fillMaxWidth().then(frame).padding(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.size(68.dp).clip(RoundedCornerShape(9.dp)).background(Ink)) {
+                image(Modifier.fillMaxSize())
+                if (badge != null) Box(Modifier.align(Alignment.BottomStart).padding(3.dp)) { Badge(badge, filled = selected) }
+            }
+            Spacer(Modifier.width(11.dp))
+            details(Modifier.weight(1f))
+        }
+        BrowseDisplayMode.CAROUSEL -> Column(Modifier.fillMaxSize().then(frame)) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                image(Modifier.fillMaxSize())
+                if (badge != null) Box(Modifier.padding(10.dp)) { Badge(badge, filled = selected) }
+            }
+            details(Modifier.fillMaxWidth().background(Color(0xAA000000)).padding(horizontal = 12.dp, vertical = 8.dp))
+        }
+        BrowseDisplayMode.GRID -> Box(Modifier.aspectRatio(1f).then(frame)) {
+            image(Modifier.fillMaxSize())
+            val inset = if (compact) 3.dp else 5.dp
+            if (!compact || (imported != true && !downloading)) {
+                if (badge != null) Box(Modifier.padding(inset)) { Badge(badge, filled = selected) }
+            }
+            if (imported == true || downloading) {
+                Box(
+                    Modifier.align(Alignment.TopEnd).padding(inset).size(17.dp)
+                        .background(Color(0xCC000000), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (downloading) {
+                        CircularProgressIndicator(Modifier.size(11.dp), strokeWidth = 1.5.dp, color = NikonYellow)
+                    } else {
+                        Icon(Icons.Rounded.Check, "已下载", tint = Mint, modifier = Modifier.size(13.dp))
+                    }
+                }
+            }
+            if (compact) {
+                if (action != null) {
+                    Box(Modifier.align(Alignment.BottomEnd).background(Color(0xAA000000), CircleShape)) { button() }
+                }
+            } else {
+                details(Modifier.align(Alignment.BottomStart).fillMaxWidth().background(Color(0xB3000000))
+                    .padding(start = 6.dp, top = 2.dp, bottom = 2.dp))
+            }
+        }
+    }
+}
+
+
+@Composable
+private fun LibraryLoading(mode: BrowseDisplayMode, columns: Int) {
+    if (mode != BrowseDisplayMode.GRID) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = NikonYellow, modifier = Modifier.size(24.dp))
+        }
+        return
+    }
     LazyVerticalGrid(
-        columns = GridCells.Fixed(3),
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 130.dp),
+        columns = GridCells.Fixed(columns),
+        contentPadding = PaddingValues(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
         userScrollEnabled = false,
     ) {
-        items(9) {
-            Column {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(1f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(InkCard),
-                )
-                Spacer(Modifier.height(6.dp))
-                Box(
-                    Modifier
-                        .fillMaxWidth(0.6f)
-                        .height(8.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(InkCard),
-                )
-            }
+        items(columns * 3) {
+            Box(Modifier.aspectRatio(1f).background(InkCard, RoundedCornerShape(12.dp)))
         }
     }
 }
 
+// Large previews live only while the pager composes their pages. Keep the grid cache small.
 @Composable
-private fun ThumbCell(
-    item: LibraryItem,
-    store: ThumbStore,
-    selected: Boolean,
-    imported: Boolean,
-    downloading: Boolean = false,
-    load: suspend () -> ByteArray?,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-    onPlay: (() -> Unit)? = null,
-) {
-    val bitmap = store.state(item.primary.handle).value
-
-    // Re-runs when the entry was never attempted (null + no record) or when it was
-    // evicted from the bounded cache; failures are recorded so they do not loop.
-    LaunchedEffect(item.primary.handle, bitmap == null) {
-        if (bitmap == null) {
-            val bytes = load()
-            val decoded = bytes?.let {
-                // JPEG decoding is CPU-bound; keep it off the UI dispatcher so
-                // scrolling/refreshing a large grid does not freeze the page.
-                withContext(Dispatchers.Default) {
-                    com.achooluv.nikonlink.util.BitmapDecoding.sampledBytes(
-                        it, 360, android.graphics.Bitmap.Config.RGB_565,
-                    )
-                }
-            }
-            if (decoded != null) store.put(item.primary.handle, decoded) else store.markEmpty(item.primary.handle)
+private fun <K> rememberPreview(
+    id: K,
+    store: ThumbStore<K>,
+    large: Boolean,
+    load: suspend (Int) -> Bitmap?,
+): Bitmap? {
+    if (large) {
+        return key(id) {
+            val cached = store.peek(id)
+            val preview by produceState(cached) { value = load(1440) ?: cached }
+            preview
         }
     }
-
-    Box(
-        Modifier
-            .aspectRatio(1f)
-            .clip(RoundedCornerShape(12.dp))
-            .background(InkCard)
-            .border(
-                width = if (selected) 2.dp else 1.dp,
-                color = if (selected) NikonYellow else NikonLinkTheme.colors.line,
-                shape = RoundedCornerShape(12.dp),
-            )
-            .clickable(enabled = enabled, onClick = onClick),
-    ) {
-        if (bitmap != null) {
-            Image(
-                bitmap = bitmap.asImageBitmap(),
-                contentDescription = item.name,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
-            )
-        } else {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    item.primary.extension.ifBlank { "IMG" },
-                    color = PaperDim,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
+    val cached = store.state(id).value
+    LaunchedEffect(id, cached == null) {
+        if (cached == null) {
+            val decoded = load(360)
+            if (decoded != null) store.put(id, decoded) else store.markEmpty(id)
         }
+    }
+    return cached
+}
 
-        Row(
-            Modifier.fillMaxWidth().padding(6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Badge(item.badge, filled = selected)
-            if (imported) {
-                Box(
-                    Modifier
-                        .size(18.dp)
-                        .background(Color(0xCC0B0B0C), CircleShape)
-                        .border(1.dp, Mint.copy(alpha = 0.6f), CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        Icons.Rounded.Check,
-                        contentDescription = "已下载",
-                        tint = Mint,
-                        modifier = Modifier.size(11.dp),
-                    )
-                }
-            } else if (downloading) {
-                Box(
-                    Modifier
-                        .size(18.dp)
-                        .background(Color(0xCC0B0B0C), CircleShape)
-                        .border(1.dp, NikonYellow.copy(alpha = 0.7f), CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(11.dp),
-                        strokeWidth = 1.5.dp,
-                        color = NikonYellow,
-                    )
-                }
-            }
-        }
+@Composable
+private fun rememberPhoneThumbnail(
+    item: PhoneMedia,
+    store: ThumbStore<String>,
+    repo: NikonLinkRepository,
+    large: Boolean,
+): Bitmap? = rememberPreview(item.uri, store, large) { maxSide ->
+    repo.phoneThumbnail(item.uri, maxSide)
+}
 
-        Column(
-            Modifier
-                .align(Alignment.BottomStart)
-                .fillMaxWidth()
-                .background(Color(0xB3000000))
-                .padding(start = 7.dp, end = 6.dp, top = 6.dp, bottom = 3.dp),
-        ) {
-            Text(
-                item.name,
-                color = Paper,
-                fontSize = 9.sp,
-                lineHeight = 9.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(3.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(formatBytes(item.size), color = PaperDim, fontSize = 8.5.sp, lineHeight = 8.5.sp)
-            }
-        }
-
-        if (onPlay != null) {
-            Box(
-                Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 8.dp, bottom = 8.dp)
-                    .size(16.dp)
-                    .clip(CircleShape)
-                    .background(Color(0x33FFFFFF))
-                    .clickable { onPlay() },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    if (item.primary.kind == FileKind.MOVIE) Icons.Rounded.PlayArrow else Icons.Rounded.Palette,
-                    contentDescription = if (item.primary.kind == FileKind.MOVIE) "播放视频" else "套用滤镜",
-                    tint = NikonYellow,
-                    modifier = Modifier.size(13.dp),
-                )
-            }
-        }
+@Composable
+private fun rememberCameraThumbnail(
+    item: LibraryItem,
+    store: ThumbStore<Int>,
+    large: Boolean,
+    load: suspend () -> ByteArray?,
+): Bitmap? = rememberPreview(item.primary.handle, store, large) { maxSide ->
+    val bytes = load() ?: return@rememberPreview null
+    withContext(Dispatchers.Default) {
+        com.achooluv.nikonlink.util.BitmapDecoding.sampledBytes(bytes, maxSide, Bitmap.Config.RGB_565)
     }
 }
 

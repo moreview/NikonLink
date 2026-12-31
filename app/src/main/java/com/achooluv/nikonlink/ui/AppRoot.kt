@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -41,6 +42,8 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -56,7 +59,46 @@ fun AppRoot(repo: NikonLinkRepository) {
     var tabIndex by rememberSaveable { mutableIntStateOf(0) }
     var showTutorial by rememberSaveable { mutableStateOf(false) }
     var showRemote by rememberSaveable { mutableStateOf(false) }
+    var settingsAiRequest by rememberSaveable { mutableIntStateOf(0) }
+    var editorReturnTab by rememberSaveable { mutableIntStateOf(0) }
+    val editorSession = remember { PhotoEditorSession() }
+    val editorWorkspaceOpen = tabIndex == 2
     var tryOnRecipe by remember { mutableStateOf<com.achooluv.nikonlink.cloud.CloudRecipe?>(null) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var gallery by remember { mutableStateOf<GallerySet?>(null) }
+    var openRequest by remember { mutableStateOf<Uri?>(null) }
+    var loadingDocument by remember { mutableStateOf(false) }
+    var pendingCloud by remember { mutableStateOf<Map<String, String>?>(null) }
+    fun applyCloud() {
+        pendingCloud?.let {
+            editorSession.updateState(editorSession.state.copy(cloud = it))
+            editorSession.switchTab(com.achooluv.nikonlink.editor.EditorTab.FILTER)
+        }
+        pendingCloud = null
+    }
+    fun edit(uri: Uri) {
+        if (loadingDocument) return
+        loadingDocument = true
+        scope.launch {
+            try {
+                if (editorSession.loadFromUri(context, uri)) {
+                    applyCloud()
+                    gallery = null
+                    editorReturnTab = 1
+                    tabIndex = 2
+                } else android.widget.Toast.makeText(context, "无法读取原图", android.widget.Toast.LENGTH_SHORT).show()
+            } finally { loadingDocument = false; pendingCloud = null }
+        }
+    }
+    fun requestEdit(uri: Uri) {
+        if (editorSession.sourceUri == uri) {
+            applyCloud()
+            gallery = null
+            editorReturnTab = 1
+            tabIndex = 2
+        } else if (editorSession.hasCanvas && editorSession.canUndo) openRequest = uri else edit(uri)
+    }
     var filterImage by remember { mutableStateOf<android.net.Uri?>(null) }
     var lastFilterImage by remember { mutableStateOf<android.net.Uri?>(null) }
     var lastTryOn by remember { mutableStateOf<com.achooluv.nikonlink.cloud.CloudRecipe?>(null) }
@@ -73,7 +115,7 @@ fun AppRoot(repo: NikonLinkRepository) {
 
     // Keep the screen awake while bytes are moving or while the remote shutter is
     // open; release it as soon as both are done so the phone can sleep again.
-    val transferring by repo.progress.map { it.active }.distinctUntilChanged()
+    val transferring by remember(repo) { repo.progress.map { it.active }.distinctUntilChanged() }
         .collectAsStateWithLifecycle(initialValue = false)
     val connectMode by repo.settings.mode.collectAsStateWithLifecycle()
     val activity = LocalContext.current as? Activity
@@ -90,6 +132,7 @@ fun AppRoot(repo: NikonLinkRepository) {
     val tabs = listOf(
         Tab("连接") { Icon(Icons.Rounded.Link, contentDescription = null) },
         Tab("浏览") { Icon(Icons.Rounded.PhotoLibrary, contentDescription = null) },
+        Tab("修图") { Icon(Icons.Rounded.AutoFixHigh, contentDescription = null) },
         Tab("云创") { Icon(Icons.Rounded.Palette, contentDescription = null) },
         Tab("设置") { Icon(Icons.Rounded.Settings, contentDescription = null) },
     )
@@ -99,29 +142,36 @@ fun AppRoot(repo: NikonLinkRepository) {
             containerColor = Ink,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             bottomBar = {
-                NavigationBar(
-                    containerColor = InkRaised,
-                    tonalElevation = 0.dp,
-                ) {
-                    tabs.forEachIndexed { index, tab ->
-                        NavigationBarItem(
-                            selected = tabIndex == index,
-                            onClick = { tabIndex = index },
-                            icon = tab.icon,
-                            label = { Text(tab.label, fontSize = 11.sp) },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = Color(0xFF161200),
-                                selectedTextColor = NikonYellow,
-                                indicatorColor = NikonYellow,
-                                unselectedIconColor = PaperDim,
-                                unselectedTextColor = PaperDim,
-                            ),
-                        )
+                if (!editorWorkspaceOpen) {
+                    NavigationBar(
+                        containerColor = InkRaised,
+                        tonalElevation = 0.dp,
+                    ) {
+                        tabs.forEachIndexed { index, tab ->
+                            NavigationBarItem(
+                                selected = tabIndex == index,
+                                onClick = {
+                                    if (index == 2 && tabIndex != 2) editorReturnTab = tabIndex
+                                    tabIndex = index
+                                },
+                                icon = tab.icon,
+                                label = { Text(tab.label, fontSize = 11.sp) },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = Color(0xFF161200),
+                                    selectedTextColor = NikonYellow,
+                                    indicatorColor = NikonYellow,
+                                    unselectedIconColor = PaperDim,
+                                    unselectedTextColor = PaperDim,
+                                ),
+                            )
+                        }
                     }
                 }
             },
         ) { inner ->
-            Box(Modifier.fillMaxSize().padding(inner).statusBarsPadding()) {
+            // The editor handles its own insets so reference photos can fill the window.
+            val content = Modifier.fillMaxSize().padding(inner)
+            Box(if (editorWorkspaceOpen) content else content.statusBarsPadding()) {
                 tabStates.SaveableStateProvider(tabIndex) {
                     when (tabIndex) {
                         0 -> ConnectScreen(
@@ -129,12 +179,24 @@ fun AppRoot(repo: NikonLinkRepository) {
                             onTutorial = { showTutorial = true },
                             onRemote = { showRemote = true },
                         )
-                        1 -> BrowseScreen(repo, onFilterImage = {
-                            lastFilterImage = it
-                            filterImage = it
-                        })
-                        2 -> CloudScreen(onTry = { tryOnRecipe = it })
-                        else -> SettingsScreen(repo)
+                        1 -> BrowseScreen(repo, onEdit = ::requestEdit, onView = { gallery = it })
+                        2 -> PhotoEditorScreen(
+                            repo = repo,
+                            session = editorSession,
+                            onOpenAiSettings = {
+                                settingsAiRequest += 1
+                                tabIndex = 4
+                            },
+                            onExit = {
+                                tabIndex = editorReturnTab.takeIf { it != 2 } ?: 0
+                            },
+                        )
+                        3 -> CloudScreen(onTry = { tryOnRecipe = it })
+                        else -> SettingsScreen(
+                            repo = repo,
+                            openAiRequest = settingsAiRequest,
+                            onOpenAiConsumed = { settingsAiRequest = 0 },
+                        )
                     }
                 }
             }
@@ -153,7 +215,23 @@ fun AppRoot(repo: NikonLinkRepository) {
             )
         }
 
-        // Full-screen remote shutter, opened from the connected emblem.
+        gallery?.let { photos ->
+            GalleryViewer(photos, repo, onClose = { gallery = null }, onEdit = ::requestEdit, onCloud = {
+                lastFilterImage = it
+                filterImage = it
+            })
+            BackHandler(enabled = filterImage == null) { gallery = null }
+        }
+        if (loadingDocument) androidx.compose.material3.CircularProgressIndicator(
+            modifier = Modifier.align(androidx.compose.ui.Alignment.Center), color = NikonYellow,
+        )
+        openRequest?.let { uri ->
+            androidx.compose.material3.AlertDialog(onDismissRequest = { openRequest = null; pendingCloud = null },
+                title = { Text("替换当前修图作品？") }, text = { Text("打开新照片将清除当前作品的编辑历史，请先保存需要的版本。") },
+                confirmButton = { androidx.compose.material3.TextButton({ openRequest = null; edit(uri) }) { Text("打开新照片") } },
+                dismissButton = { androidx.compose.material3.TextButton({ openRequest = null; pendingCloud = null }) { Text("取消") } })
+        }
+        // Cloud filter previews remain accessible from the full-screen viewer.
         AnimatedVisibility(
             visible = filterImage != null,
             enter = fadeIn(tween(220)) + slideInVertically(tween(260)) { height -> height / 14 },
@@ -162,7 +240,11 @@ fun AppRoot(repo: NikonLinkRepository) {
             Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { } }) {
                 (filterImage ?: lastFilterImage)?.let { uri ->
                     key(uri) {
-                        FilterPreviewScreen(uri, favoritesOnly, onClose = { filterImage = null })
+                        FilterPreviewScreen(uri, favoritesOnly, onClose = { filterImage = null }, onApply = { params ->
+                            filterImage = null
+                            pendingCloud = params
+                            requestEdit(uri)
+                        })
                     }
                 }
             }

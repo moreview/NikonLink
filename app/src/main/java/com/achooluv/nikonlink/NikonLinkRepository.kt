@@ -3,10 +3,13 @@ package com.achooluv.nikonlink
 import android.app.Application
 import android.net.Network
 import android.util.LruCache
+import com.achooluv.nikonlink.ai.AiStore
 import com.achooluv.nikonlink.camera.CameraFile
 import com.achooluv.nikonlink.camera.CameraIdentity
 import com.achooluv.nikonlink.camera.CameraProfile
+import com.achooluv.nikonlink.camera.FileKind
 import com.achooluv.nikonlink.data.ConnectMode
+import com.achooluv.nikonlink.data.DownloadLocation
 import com.achooluv.nikonlink.data.SettingsStore
 import com.achooluv.nikonlink.net.CameraWifi
 import com.achooluv.nikonlink.net.LanScanner
@@ -52,6 +55,16 @@ data class CameraExtras(
     val lens: String? = null,
     val exposure: String? = null,
     val shutterCount: Int? = null,
+)
+
+/** A downloaded file in the configured phone-side MediaStore folder. */
+data class PhoneMedia(
+    val uri: String,
+    val name: String,
+    val size: Long,
+    val modifiedAt: Long,
+    val kind: FileKind,
+    val mimeType: String,
 )
 
 /** Shown when Wi-Fi station mode cannot find a camera on the current LAN. */
@@ -144,6 +157,9 @@ private const val PAGE_SIZE = 24
 class NikonLinkRepository private constructor(private val app: Application) {
 
     val settings = SettingsStore(app)
+
+    /** AI providers, keys and key-bound model lists. */
+    val ai = AiStore(app)
     init {
         // v3 defaults: every remote tool hidden, preview at 流畅.
         settings.applyToolDefaultsOnce()
@@ -169,8 +185,15 @@ class NikonLinkRepository private constructor(private val app: Application) {
     private val _files = MutableStateFlow<List<CameraFile>>(emptyList())
     val files: StateFlow<List<CameraFile>> = _files
 
+    /** Files in the configured phone-side download folder. */
+    private val _phoneFiles = MutableStateFlow<List<PhoneMedia>>(emptyList())
+    val phoneFiles: StateFlow<List<PhoneMedia>> = _phoneFiles
+
     private val _libraryBusy = MutableStateFlow(false)
     val libraryBusy: StateFlow<Boolean> = _libraryBusy
+
+    private val _phoneBusy = MutableStateFlow(false)
+    val phoneBusy: StateFlow<Boolean> = _phoneBusy
 
     private val _hasMore = MutableStateFlow(false)
     val hasMore: StateFlow<Boolean> = _hasMore
@@ -1658,6 +1681,8 @@ class NikonLinkRepository private constructor(private val app: Application) {
     private var fillJob: Job? = null
     private var libraryRefreshJob: Job? = null
     private var loadMoreJob: Job? = null
+    private var phoneLibraryJob: Job? = null
+    private var phoneLibraryGeneration = 0L
     private var disconnectJob: Job? = null
     private val libraryMutex = Mutex()
 
@@ -1724,6 +1749,151 @@ class NikonLinkRepository private constructor(private val app: Application) {
                 Diagnostics.log("库刷新失败：${humanError(e)}")
             } finally {
                 _libraryBusy.value = false
+            }
+        }
+    }
+
+    /** Refreshes the phone-side file list from the configured MediaStore folder. */
+    fun refreshPhoneLibrary() {
+        phoneLibraryJob?.cancel()
+        val generation = ++phoneLibraryGeneration
+        phoneLibraryJob = scope.launch {
+            _phoneBusy.value = true
+            try {
+                val loaded = queryPhoneMedia()
+                if (generation == phoneLibraryGeneration) _phoneFiles.value = loaded
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                Diagnostics.log("读取手机文件失败：${e.message}")
+            } finally {
+                if (generation == phoneLibraryGeneration) _phoneBusy.value = false
+            }
+        }
+    }
+
+    private fun queryPhoneMedia(): List<PhoneMedia> {
+        val out = ArrayList<PhoneMedia>()
+        val customPath = settings.customDownloadPath.value
+        // Keep previously downloaded files visible after the user changes the
+        // destination: phone browsing is a library, not just the latest folder.
+        val imageFolders = buildSet {
+            add(settings.imageRelativePath())
+            DownloadLocation.entries.forEach { add(it.imagePath(customPath)) }
+            add("Pictures/NikonLink")
+        }
+        val videoFolders = buildSet {
+            add(settings.videoRelativePath())
+            DownloadLocation.entries.forEach { add(it.videoPath(customPath)) }
+            add("Movies/NikonLink")
+        }
+        val images = android.provider.MediaStore.Images.Media.getContentUri(
+            android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY,
+        )
+        val videos = android.provider.MediaStore.Video.Media.getContentUri(
+            android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY,
+        )
+        for (folder in imageFolders) {
+            queryPhoneMediaFrom(
+                collection = images,
+                relativePath = folder.trimEnd('/') + "/",
+                isVideo = false,
+                out = out,
+            )
+        }
+        for (folder in videoFolders) {
+            queryPhoneMediaFrom(
+                collection = videos,
+                relativePath = folder.trimEnd('/') + "/",
+                isVideo = true,
+                out = out,
+            )
+        }
+        return out.distinctBy { it.uri }.sortedByDescending { it.modifiedAt }
+    }
+
+    private fun queryPhoneMediaFrom(
+        collection: android.net.Uri,
+        relativePath: String,
+        isVideo: Boolean,
+        out: MutableList<PhoneMedia>,
+    ) {
+        val projection = arrayOf(
+            android.provider.MediaStore.MediaColumns._ID,
+            android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+            android.provider.MediaStore.MediaColumns.SIZE,
+            android.provider.MediaStore.MediaColumns.DATE_MODIFIED,
+            android.provider.MediaStore.MediaColumns.MIME_TYPE,
+        )
+        val selection = "${android.provider.MediaStore.MediaColumns.RELATIVE_PATH}=?"
+        runCatching {
+            app.contentResolver.query(
+                collection,
+                projection,
+                selection,
+                arrayOf(relativePath),
+                "${android.provider.MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.MediaColumns._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.MediaColumns.DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.MediaColumns.SIZE)
+                val dateCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.MediaColumns.DATE_MODIFIED)
+                val mimeCol = cursor.getColumnIndexOrThrow(android.provider.MediaStore.MediaColumns.MIME_TYPE)
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(nameCol) ?: continue
+                    val uri = android.content.ContentUris.withAppendedId(collection, cursor.getLong(idCol))
+                    val lower = name.lowercase()
+                    val kind = when {
+                        isVideo -> FileKind.MOVIE
+                        lower.endsWith(".nef") -> FileKind.RAW
+                        lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> FileKind.JPEG
+                        else -> FileKind.OTHER
+                    }
+                    out += PhoneMedia(
+                        uri = uri.toString(),
+                        name = name,
+                        size = cursor.getLong(sizeCol),
+                        modifiedAt = cursor.getLong(dateCol),
+                        kind = kind,
+                        mimeType = cursor.getString(mimeCol).orEmpty(),
+                    )
+                }
+            }
+        }.onFailure { Diagnostics.log("查询手机文件失败：${it.message}") }
+    }
+
+    /** A bounded preview for a phone-side file, using MediaStore's thumbnail service. */
+    suspend fun phoneThumbnail(uri: String, maxSide: Int = 384): android.graphics.Bitmap? = withContext(Dispatchers.IO) {
+        val parsed = android.net.Uri.parse(uri)
+        runCatching {
+            app.contentResolver.loadThumbnail(
+                parsed,
+                android.util.Size(maxSide, maxSide),
+                null,
+            )
+        }.getOrNull()
+            ?: runCatching {
+                com.achooluv.nikonlink.util.BitmapDecoding.fromUri(app, parsed, maxSide)
+            }.getOrNull()
+    }
+
+    /** Opens a phone-side file in the system gallery/player. */
+    suspend fun openPhoneMedia(media: PhoneMedia): Boolean {
+        val mime = media.mimeType.ifBlank {
+            if (media.kind == FileKind.MOVIE) "video/*" else "image/*"
+        }
+        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+            setDataAndType(android.net.Uri.parse(media.uri), mime)
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return withContext(Dispatchers.Main) {
+            try {
+                app.startActivity(intent)
+                true
+            } catch (e: android.content.ActivityNotFoundException) {
+                Diagnostics.log("没有可打开该文件的相册/播放器：${e.message}")
+                false
             }
         }
     }
@@ -1923,7 +2093,11 @@ class NikonLinkRepository private constructor(private val app: Application) {
     }
 
     private fun findVideoUri(name: String): android.net.Uri? =
-        findMediaUri(android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, name)
+        findMediaUri(
+            android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            name,
+            settings.videoRelativePath(),
+        )
 
     // -------------------------------------------------------------- transfers
 
@@ -2057,12 +2231,34 @@ class NikonLinkRepository private constructor(private val app: Application) {
         else withContext(Dispatchers.IO) { findImageUri(file.name) }
 
     private fun findImageUri(name: String): android.net.Uri? =
-        findMediaUri(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, name)
+        findMediaUri(
+            android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            name,
+            settings.imageRelativePath(),
+        )
 
-    private fun findMediaUri(collection: android.net.Uri, name: String): android.net.Uri? = runCatching {
+    private fun findMediaUri(
+        collection: android.net.Uri,
+        name: String,
+        preferredFolder: String,
+    ): android.net.Uri? =
+        findMediaUriInFolder(collection, name, preferredFolder.trimEnd('/') + "/")
+            ?: findMediaUriInFolder(collection, name, null)
+
+    private fun findMediaUriInFolder(
+        collection: android.net.Uri,
+        name: String,
+        relativePath: String?,
+    ): android.net.Uri? = runCatching {
         val projection = arrayOf(android.provider.MediaStore.MediaColumns._ID)
-        val selection = "${android.provider.MediaStore.MediaColumns.DISPLAY_NAME}=?"
-        app.contentResolver.query(collection, projection, selection, arrayOf(name), null)?.use { cursor ->
+        val selection = if (relativePath == null) {
+            "${android.provider.MediaStore.MediaColumns.DISPLAY_NAME}=?"
+        } else {
+            "${android.provider.MediaStore.MediaColumns.RELATIVE_PATH}=? AND " +
+                "${android.provider.MediaStore.MediaColumns.DISPLAY_NAME}=?"
+        }
+        val args = if (relativePath == null) arrayOf(name) else arrayOf(relativePath, name)
+        app.contentResolver.query(collection, projection, selection, args, null)?.use { cursor ->
             if (!cursor.moveToFirst()) null
             else android.content.ContentUris.withAppendedId(collection, cursor.getLong(0))
         }
@@ -2083,15 +2279,22 @@ class NikonLinkRepository private constructor(private val app: Application) {
         val selection = "${android.provider.MediaStore.MediaColumns.RELATIVE_PATH}=? AND " +
             "(${android.provider.MediaStore.MediaColumns.DISPLAY_NAME}=? OR " +
             "${android.provider.MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?)"
-        for ((collection, folder) in listOf(
-            images to "Pictures/NikonLink/",
-            videos to "Movies/NikonLink/",
-        )) {
-            try {
-                val count = app.contentResolver.delete(collection, selection, arrayOf(folder, variants[0], variants[1]))
-                if (count > 0) Diagnostics.log("已删除本地副本：$name（$count 个）")
-            } catch (e: SecurityException) {
-                Diagnostics.log("删除本地副本失败（权限）：$name ${e.message}")
+        val imageFolders = listOf(settings.imageRelativePath(), "Pictures/NikonLink")
+            .map { it.trimEnd('/') + "/" }.distinct()
+        val videoFolders = listOf(settings.videoRelativePath(), "Movies/NikonLink")
+            .map { it.trimEnd('/') + "/" }.distinct()
+        for ((collection, folders) in listOf(images to imageFolders, videos to videoFolders)) {
+            for (folder in folders) {
+                try {
+                    val count = app.contentResolver.delete(
+                        collection,
+                        selection,
+                        arrayOf(folder, variants[0], variants[1]),
+                    )
+                    if (count > 0) Diagnostics.log("已删除本地副本：$name（$count 个）")
+                } catch (e: SecurityException) {
+                    Diagnostics.log("删除本地副本失败（权限）：$name ${e.message}")
+                }
             }
         }
     }
