@@ -1,0 +1,61 @@
+{
+  "format": "nikonlink.ai",
+  "version": 1,
+  "selectedProvider": "studio",
+  "selectedModel": "demo-image",
+  "selectedKey": "b",
+  "providers": [
+    {
+      "id": "studio",
+      "name": "影棚 · Demo",
+      "baseUrl": "https://example.invalid/v1",
+      "authMode": "bearer",
+      "listProtocol": "openai",
+      "imageProtocol": "openai_images",
+      "modelListPath": "/models",
+      "textToImagePath": "/images/generations",
+      "imageToImagePath": "/images/edits",
+      "chatPath": "/chat/completions",
+      "extraHeaders": [
+        {
+          "name": "X-Studio",
+          "value": "example"
+        }
+      ],
+      "keys": [
+        {
+          "id": "a",
+          "label": "测试 a",
+          "secret": "fake-a",
+          "lastError": null,
+          "lastUsedAt": 0,
+          "lastSyncAt": 0,
+          "modelCount": 1
+        },
+        {
+          "id": "b",
+          "label": "测试 b",
+          "secret": "fake-b",
+          "lastError": null,
+          "lastUsedAt": 0,
+          "lastSyncAt": 0,
+          "modelCount": 1
+        }
+      ],
+      "models": [
+        {
+          "id": "demo-image",
+          "name": "Demo",
+          "keyIds": [
+            "a",
+            "b"
+          ],
+          "manualKeyIds": [
+            "b"
+          ]
+        }
+      ],
+      "lastSyncAt": 0
+    }
+  ]
+}

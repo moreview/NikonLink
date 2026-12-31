@@ -19,6 +19,10 @@
 
 ---
 
+## Windows 桌面版
+
+新增 [NikonLink 影像工作台](desktop/README.md)，面向 Windows x64，使用 Rust + egui。支持无线相机连接、本地 NEF 显影、批量下载与导出、云创试色和 AI 创作。桌面版与本分支 Android 版可通过「AI 服务商」互导配置。下文的 APK 与机身实测说明针对 Android 版。
+
 ## 下载与安装
 
 1. 到 [Releases](https://github.com/AchooLuv/NikonLink/releases/latest) 下载 `NikonLink-<版本>-arm64.apk`

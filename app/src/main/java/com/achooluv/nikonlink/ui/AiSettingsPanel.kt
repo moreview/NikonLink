@@ -2,6 +2,10 @@ package com.achooluv.nikonlink.ui
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -155,6 +159,43 @@ fun AiSettingsPanel(store: AiStore, onBack: () -> Unit) {
         }
     }
 
+    var transfer by remember { mutableStateOf("") }
+    val saveConfig = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) scope.launch {
+            val ok = runCatching { withContext(Dispatchers.IO) {
+                checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).bufferedWriter().use { it.write(store.exportConfig()) }
+            } }.isSuccess
+            toast(if (ok) "已导出，请妥善保管密钥" else "导出失败")
+        }
+    }
+    val openConfig = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            val ok = runCatching { withContext(Dispatchers.IO) {
+                val bytes = checkNotNull(context.contentResolver.openInputStream(uri)).use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(8192)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        require(out.size() + n <= 8 * 1024 * 1024)
+                        out.write(buffer, 0, n)
+                    }
+                    out.toByteArray()
+                }
+                store.importConfig(bytes.toString(Charsets.UTF_8))
+            } }.isSuccess
+            toast(if (ok) "已导入 AI 服务商" else "导入失败，请检查文件内容或版本")
+        }
+    }
+    if (transfer.isNotEmpty()) AlertDialog(
+        onDismissRequest = { transfer = "" }, title = { Text("${transfer} AI 配置") },
+        text = { Text(if (transfer == "导出") "文件包含明文 API Key 和请求头，请仅在自己的设备间传递，使用后删除。"
+            else "选择文件后将替换全部 AI 服务商、密钥与模型，请先备份。仅导入可信文件，使用前核对地址。") },
+        confirmButton = { TextButton(onClick = {
+            if (transfer == "导出") saveConfig.launch("NikonLink-AI.json") else openConfig.launch(arrayOf("*/*"))
+            transfer = ""
+        }) { Text("继续") } }, dismissButton = { TextButton(onClick = { transfer = "" }) { Text("取消") } },
+    )
     if (providerEditorOpen) {
         BackHandler(onBack = ::closeProviderEditor)
         ProviderEditorPage(
@@ -214,6 +255,10 @@ fun AiSettingsPanel(store: AiStore, onBack: () -> Unit) {
                 .padding(horizontal = 16.dp),
         ) {
             Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = { transfer = "导入" }) { Text("导入配置") }
+                TextButton(enabled = providers.isNotEmpty(), onClick = { transfer = "导出" }) { Text("导出配置") }
+            }
             if (providers.isEmpty()) {
                 Surface(
                     shape = RoundedCornerShape(22.dp),

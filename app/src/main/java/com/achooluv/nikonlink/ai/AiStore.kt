@@ -7,8 +7,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 
@@ -360,7 +358,7 @@ class AiStore(context: Context) {
 
     private fun publish(providers: List<AiProvider>) {
         _providers.value = providers
-        prefs.edit().putString(KEY_PROVIDERS, encodeProviders(providers).toString()).apply()
+        prefs.edit().putString(KEY_PROVIDERS, AiConfigCodec.encodeProviders(providers).toString()).apply()
         normalizeSelectionLocked()
     }
 
@@ -422,133 +420,21 @@ class AiStore(context: Context) {
                 .thenBy { it.model.id.lowercase() },
         )
 
-    private fun encodeProviders(providers: List<AiProvider>): JSONArray {
-        val root = JSONArray()
-        for (provider in providers) {
-            val headers = JSONArray()
-            for ((name, value) in provider.extraHeaders) {
-                headers.put(JSONObject().put("name", name).put("value", value))
-            }
-            val keys = JSONArray()
-            for (key in provider.keys) {
-                keys.put(
-                    JSONObject()
-                        .put("id", key.id)
-                        .put("label", key.label)
-                        .put("secret", key.secret)
-                        .put("lastSyncAt", key.lastSyncAt)
-                        .put("lastError", key.lastError ?: JSONObject.NULL)
-                        .put("lastUsedAt", key.lastUsedAt)
-                        .put("modelCount", key.modelCount),
-                )
-            }
-            val models = JSONArray()
-            for (model in provider.models) {
-                models.put(
-                    JSONObject()
-                        .put("id", model.id)
-                        .put("name", model.name)
-                        .put("keyIds", JSONArray(model.keyIds.toList()))
-                        .put("manualKeyIds", JSONArray(model.manualKeyIds.toList())),
-                )
-            }
-            root.put(
-                JSONObject()
-                    .put("id", provider.id)
-                    .put("name", provider.name)
-                    .put("listProtocol", provider.listProtocol.key)
-                    .put("imageProtocol", provider.imageProtocol.key)
-                    .put("authMode", provider.authMode.key)
-                    .put("baseUrl", provider.baseUrl)
-                    .put("modelListPath", provider.modelListPath)
-                    .put("textToImagePath", provider.textToImagePath)
-                    .put("imageToImagePath", provider.imageToImagePath)
-                    .put("chatPath", provider.chatPath)
-                    .put("extraHeaders", headers)
-                    .put("keys", keys)
-                    .put("models", models)
-                    .put("lastSyncAt", provider.lastSyncAt),
-            )
-        }
-        return root
+    /** Only explicitly exported files contain portable, unencrypted credentials. */
+    fun exportConfig(): String = synchronized(lock) {
+        AiConfigCodec.export(_providers.value, _selection.value)
     }
 
-    private fun loadProviders(): List<AiProvider> {
-        val raw = prefs.getString(KEY_PROVIDERS, null) ?: return emptyList()
-        return runCatching {
-            val root = JSONArray(raw)
-            val providers = ArrayList<AiProvider>()
-            for (i in 0 until root.length()) {
-                val obj = root.optJSONObject(i) ?: continue
-                val keys = ArrayList<AiKey>()
-                obj.optJSONArray("keys")?.let { array ->
-                    for (k in 0 until array.length()) {
-                        val item = array.optJSONObject(k) ?: continue
-                        keys += AiKey(
-                            id = item.optString("id").ifBlank { UUID.randomUUID().toString() },
-                            label = item.optString("label").ifBlank { "Key ${k + 1}" },
-                            secret = item.optString("secret"),
-                            lastSyncAt = item.optLong("lastSyncAt", 0L),
-                            lastError = item.optString("lastError").takeIf { it.isNotBlank() && it != "null" },
-                            lastUsedAt = item.optLong("lastUsedAt", 0L),
-                            modelCount = item.optInt("modelCount", 0),
-                        )
-                    }
-                }
-                val models = ArrayList<AiModel>()
-                obj.optJSONArray("models")?.let { array ->
-                    for (m in 0 until array.length()) {
-                        val item = array.optJSONObject(m) ?: continue
-                        val id = item.optString("id").trim()
-                        if (id.isEmpty()) continue
-                        models += AiModel(
-                            id = id,
-                            name = item.optString("name").ifBlank { id },
-                            keyIds = readStringSet(item.optJSONArray("keyIds")),
-                            manualKeyIds = readStringSet(item.optJSONArray("manualKeyIds")),
-                        )
-                    }
-                }
-                val headers = linkedMapOf<String, String>()
-                obj.optJSONArray("extraHeaders")?.let { array ->
-                    for (h in 0 until array.length()) {
-                        val item = array.optJSONObject(h) ?: continue
-                        val name = item.optString("name").trim()
-                        if (name.isNotBlank()) headers[name] = item.optString("value")
-                    }
-                }
-                val imageProtocol = AiImageProtocol.from(obj.optString("imageProtocol"))
-                val defaultPaths = defaultPathsFor(imageProtocol)
-                providers += AiProvider(
-                    id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
-                    name = obj.optString("name").ifBlank { "未命名服务商" },
-                    listProtocol = AiModelListProtocol.from(obj.optString("listProtocol")),
-                    imageProtocol = imageProtocol,
-                    authMode = AiAuthMode.from(obj.optString("authMode")),
-                    baseUrl = obj.optString("baseUrl"),
-                    modelListPath = obj.optString("modelListPath").ifBlank { "/models" },
-                    textToImagePath = obj.optString("textToImagePath").ifBlank { defaultPaths.first },
-                    imageToImagePath = obj.optString("imageToImagePath").ifBlank { defaultPaths.second },
-                    chatPath = obj.optString("chatPath").ifBlank { defaultPaths.third },
-                    extraHeaders = headers,
-                    keys = keys,
-                    models = models,
-                    lastSyncAt = obj.optLong("lastSyncAt", 0L),
-                )
-            }
-            providers
-        }.getOrDefault(emptyList())
+    fun importConfig(text: String) {
+        val (next, selection) = AiConfigCodec.parse(text)
+        synchronized(lock) {
+            publish(next)
+            if (selection != null) setSelectionLocked(selection)
+        }
     }
 
-    private fun readStringSet(array: JSONArray?): Set<String> {
-        if (array == null) return emptySet()
-        val set = linkedSetOf<String>()
-        for (i in 0 until array.length()) {
-            val value = array.optString(i)
-            if (value.isNotBlank()) set += value
-        }
-        return set
-    }
+    private fun loadProviders(): List<AiProvider> =
+        AiConfigCodec.decodeProviders(prefs.getString(KEY_PROVIDERS, null) ?: "[]")
 
     private fun bitmapToJpeg(bitmap: Bitmap): ByteArray {
         val maxSide = 2048
